@@ -147,6 +147,11 @@ public final class CapturePipeline {
                     }
                     Log.i(TAG, "captured bitmap " + bitmap.getWidth() + "x" + bitmap.getHeight()
                             + " try=" + captureTries);
+                    // OCR/vision is now running; the pipeline is no longer "waiting for
+                    // text", so release PENDING here. Otherwise a successful OCR capture
+                    // would leave PENDING stuck true and block later broadcast triggers
+                    // (the app icon still worked because TriggerActivity bypasses it).
+                    PENDING.set(false);
                     QuestionProcessor.process(appContext, bitmap, () -> {
                         if (generation != GENERATION.get()) {
                             return;
@@ -155,7 +160,6 @@ public final class CapturePipeline {
                             Log.i(TAG, "OCR found no usable text, retrying capture");
                             MAIN.postDelayed(() -> scheduleCapture(generation), RETRY_DELAY_MS);
                         } else {
-                            PENDING.set(false);
                             OverlayManager.showError(
                                     "没有识别到题目文字。\n可能页面还在加载、题目在图片里，或当前页面被遮挡。\n"
                                             + "稍等片刻再按一次；若反复失败，请把当前页面截图发给我。");

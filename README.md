@@ -137,7 +137,8 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 `com.dsh.screenqa.CAPTURE` 是一个导出的广播，用于让 TapTap 补丁触发识题。从 1.0.1 起：
 
-- Android 14 及以上只接受来自 `com.kieronquinn.app.taptap`（或 `com.android.shell`）的触发，并带 1.2 秒冷却、每分钟最多 8 次；ADB 的 `am broadcast` 通常不带发送包名，实测会被拒绝，自测请用 `TriggerActivity`；
+- Android 14 及以上会尝试校验发送方包名/UID（白名单：`com.kieronquinn.app.taptap`、`com.android.shell`），并带 1.2 秒冷却、每分钟最多 8 次；
+- 但 Android 17（HyperOS 实测）默认隐藏广播发送方身份：发送方未用 `BroadcastOptions.setShareIdentityEnabled(true)` 显式共享时，接收方拿到的 `getSentFromPackage()` 为 `null`、`getSentFromUid()` 为 `-1`。TapTap 补丁版没有 opt-in，因此 1.0.4 起：**拿得到身份时仍按白名单校验，拿不到身份时放行**，由冷却、限流和“同一时刻只跑一次识别”兜底；ADB 的 `am broadcast` 也能触发；
 - Android 11–13 没有可靠的发送方身份 API，**任何应用仍可触发**，请勿在装有不可信应用的设备上开启无障碍。
 
 安全问题请见 [SECURITY.md](SECURITY.md)。

@@ -5,7 +5,7 @@
 | 组件 | 作用 |
 | --- | --- |
 | `TriggerActivity` | 应用图标入口；透明 Activity，触发截屏后结束 |
-| `CaptureReceiver` | 接收 TapTap 广播 `com.dsh.screenqa.CAPTURE`，校验发送方与限流后交给 `CapturePipeline` |
+| `CaptureReceiver` | 接收 TapTap 广播 `com.dsh.screenqa.CAPTURE`，尽量校验发送方身份、限流并检查管线是否空闲后交给 `CapturePipeline` |
 | `ScreenQaTileService` | 控制中心快捷开关 |
 | `CapturePipeline` | 统一触发流程：轮询等待文本稳定、回退 OCR、隐藏悬浮窗、重拍重试 |
 | `ScreenCaptureService` | 无障碍服务；`takeScreenshot()`；读取当前窗口及其他应用窗口文本（按屏幕位置排序、过滤网址栏） |
@@ -28,6 +28,8 @@ TapTap 双击
 ```
 
 应用图标和快捷开关走相似路径，但不经过广播。
+
+广播发送方校验的细节：Android 14+ 上若系统提供了发送方包名/UID，就只放行 `com.kieronquinn.app.taptap` 和 `com.android.shell`；Android 17 默认隐藏发送方身份（发送方未用 `BroadcastOptions.setShareIdentityEnabled(true)` 显式共享时，`getSentFromPackage()` 为 `null`、`getSentFromUid()` 为 `-1`），TapTap 补丁版实测拿不到身份，此时放行，仅依赖 1.2 秒冷却、每分钟 8 次限流和 `CapturePipeline` 的空闲检查兜底。
 
 ## 文本来源
 
@@ -59,6 +61,7 @@ TapTap 双击
 - 只有 `requestId == LATEST_REQUEST` 的回调才能更新胶囊。
 - 旧请求晚到的结果会被丢弃，避免覆盖当前题。
 - `CapturePipeline` 用 `GENERATION` 序号丢弃过期轮询/截图回调；重复触发时若仍在等待则忽略。
+- `CapturePipeline.PENDING` 只在等待节点文本、隐藏胶囊、截屏与 OCR 期间为 true；一进入处理/请求阶段就复位（1.0.4 修复），否则 OCR 成功后 `PENDING` 永远为 true，后续广播触发会被当成“管线忙”静默丢弃。
 - 触发后自适应等待：连续两次读到相同文本才发送；页面加载慢时回退 OCR 并重拍，最多 3 次。
 
 ## 悬浮窗
