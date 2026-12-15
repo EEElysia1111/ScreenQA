@@ -5,25 +5,28 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
 
 public class CaptureReceiver extends BroadcastReceiver {
 
     public static final String ACTION = "com.dsh.screenqa.CAPTURE";
 
     /**
-     * 唯一允许触发截屏的发送方：TapTap 补丁版。
+     * 允许触发截屏的发送方：
+     * - com.kieronquinn.app.taptap：TapTap 补丁版（正常使用）
+     * - com.android.shell：adb shell am broadcast，用于开发和自测
      * 只在 Android 14+ 能校验（BroadcastReceiver#getSentFromPackage）。
      */
-    private static final String ALLOWED_SENDER = "com.kieronquinn.app.taptap";
+    private static final String[] ALLOWED_SENDERS = {
+            "com.kieronquinn.app.taptap",
+            "com.android.shell"
+    };
 
     /** 两次触发的最小间隔。 */
-    private static final long MIN_INTERVAL_MS = 2000L;
+    private static final long MIN_INTERVAL_MS = 1200L;
     /** 限流窗口长度。 */
     private static final long WINDOW_MS = 60_000L;
     /** 每个窗口内最多触发次数。 */
-    private static final int MAX_PER_WINDOW = 6;
+    private static final int MAX_PER_WINDOW = 8;
 
     private static final String KEY_LAST = "trigger_last_ms";
     private static final String KEY_WINDOW_START = "trigger_window_start_ms";
@@ -41,35 +44,34 @@ public class CaptureReceiver extends BroadcastReceiver {
         if (!allowByRateLimit(app)) {
             return;
         }
-        OverlayManager.showLoading(app);
-        // Give the WebView/accessibility tree a moment to settle after switching
-        // to the next question, otherwise we may read the previous page.
-        new Handler(Looper.getMainLooper()).postDelayed(() ->
-                ScreenCaptureService.capture(new ScreenCaptureService.Callback() {
-                    @Override
-                    public void onBitmap(android.graphics.Bitmap bitmap) {
-                        QuestionProcessor.process(app, bitmap);
-                    }
-
-                    @Override
-                    public void onError(String message) {
-                        OverlayManager.showError(app, message);
-                    }
-                }), 450);
+        if (CapturePipeline.isPending()) {
+            // A capture is already waiting for text; bail out instead of restarting.
+            return;
+        }
+        CapturePipeline.start(app);
     }
 
     /**
-     * Android 14 起广播可以拿到发送方包名，只放行 TapTap 补丁。
+     * Android 14 起广播可以拿到发送方包名，只放行 TapTap 补丁与 adb shell。
      * 更低版本没有可靠 API，只能依赖限流，见 SECURITY.md 的已知限制。
      */
     private boolean isAllowedSender() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             return true;
         }
-        return ALLOWED_SENDER.equals(getSentFromPackage());
+        String sender = getSentFromPackage();
+        if (sender == null) {
+            return false;
+        }
+        for (String allowed : ALLOWED_SENDERS) {
+            if (allowed.equals(sender)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    /** 2 秒冷却 + 每分钟上限，限制被其他应用滥用时的消耗。 */
+    /** 1.2 秒冷却 + 每分钟上限，限制被其他应用滥用时的消耗。 */
     private boolean allowByRateLimit(Context app) {
         SharedPreferences prefs = Prefs.get(app);
         long now = System.currentTimeMillis();

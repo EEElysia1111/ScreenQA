@@ -13,19 +13,9 @@ public class TriggerActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-
-        ScreenCaptureService.capture(new ScreenCaptureService.Callback() {
-            @Override
-            public void onBitmap(android.graphics.Bitmap bitmap) {
-                QuestionProcessor.process(getApplicationContext(), bitmap);
-                finish();
-            }
-
-            @Override
-            public void onError(String message) {
-                OverlayManager.showError(getApplicationContext(), message);
-                finish();
-            }
-        });
+        // Finish first so the underlying question page becomes the active window
+        // again before the pipeline starts reading it.
+        finish();
+        CapturePipeline.start(getApplicationContext());
     }
 }

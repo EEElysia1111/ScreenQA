@@ -39,38 +39,79 @@ public final class OverlayManager {
     private static String fullText = "";
     private static String compactText = "";
 
+    /**
+     * "识别中…" pill is only a hint that a capture is in progress. It must not
+     * appear in the screenshot / accessibility tree, otherwise the OCR reads the
+     * pill text instead of the question. The accessibility service flag
+     * FLAG_RETRIEVE_INTERACTIVE_WINDOWS can exclude it from node text, and for
+     * the OCR path the pipeline calls {@link #hideForCapture()} before taking
+     * the screenshot.
+     */
+    private static boolean captureHintMode = false;
+
     private OverlayManager() {
     }
 
-    public static void showLoading(Context context) {
-        showPill(context, "识别中…");
+    public static void setContext(Context context) {
+        if (context != null) {
+            appContext = context.getApplicationContext();
+        }
     }
 
-    public static void showThinking(Context context, boolean reasoning) {
-        showPill(context, reasoning ? "深度思考中…" : "DeepSeek 解题中…");
+    public static void showLoading() {
+        showPill("识别中…", true);
     }
 
-    public static void showAnswer(Context context, String answer) {
+    public static void showThinking(boolean reasoning) {
+        showPill(reasoning ? "深度思考中…" : "DeepSeek 解题中…", false);
+    }
+
+    public static void showAnswer(String answer) {
         fullText = answer == null ? "" : answer.trim();
         compactText = compact(fullText);
-        showPill(context, compactText);
+        showPill(compactText, false);
     }
 
-    public static void showError(Context context, String message) {
+    public static void showError(String message) {
         fullText = "⚠ " + message;
         compactText = "识别失败 · 点开";
-        showPill(context, compactText);
+        showPill(compactText, false);
     }
 
-    private static void showPill(Context context, String text) {
-        Context app = context.getApplicationContext();
+    /**
+     * Removes any overlay view before a screenshot is taken so the captured
+     * frame only contains the question page.
+     */
+    public static void hideForCapture() {
         MAIN.post(() -> {
+            captureHintMode = false;
+            try {
+                if (windowManager != null) {
+                    if (pill != null && pill.getParent() != null) {
+                        windowManager.removeView(pill);
+                    }
+                    if (card != null && card.getParent() != null) {
+                        windowManager.removeView(card);
+                    }
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "hideForCapture failed", e);
+            }
+        });
+    }
+
+    private static void showPill(String text, boolean captureHint) {
+        MAIN.post(() -> {
+            Context app = appContext;
+            if (app == null) {
+                return;
+            }
             if (!Settings.canDrawOverlays(app)) {
                 Toast.makeText(app, "请先授予悬浮窗权限", Toast.LENGTH_LONG).show();
                 return;
             }
             try {
-                appContext = app;
+                captureHintMode = captureHint;
                 if (windowManager == null) {
                     windowManager = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
                 }
@@ -81,6 +122,12 @@ public final class OverlayManager {
                     buildPill(app);
                 }
                 pill.setText(text);
+                Log.i(TAG, "pill show text=" + text + " captureHint=" + captureHint
+                        + " y=" + pillParams.y);
+                // FLAG_LAYOUT_NO_LIMITS lets the pill cover the status bar on
+                // Android 11-14, but it is absent from the accessibility tree
+                // and screenshots while "识别中…" is showing.
+                pillParams.flags = basePillFlags() | (captureHint ? 0 : WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
                 if (pill.getParent() == null) {
                     windowManager.addView(pill, pillParams);
                 } else {
@@ -92,23 +139,27 @@ public final class OverlayManager {
         });
     }
 
-    public static void expand(Context context) {
-        if (context != null) {
-            appContext = context.getApplicationContext();
-        }
+    private static int basePillFlags() {
+        return WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+    }
+
+    public static void expand() {
         MAIN.post(() -> {
             try {
-                if (appContext == null || !Settings.canDrawOverlays(appContext)) {
+                Context app = appContext;
+                if (app == null || !Settings.canDrawOverlays(app)) {
                     return;
                 }
                 if (windowManager == null) {
-                    windowManager = (WindowManager) appContext.getSystemService(Context.WINDOW_SERVICE);
+                    windowManager = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
                 }
                 if (pill != null && pill.getParent() != null) {
                     windowManager.removeView(pill);
                 }
                 if (card == null) {
-                    buildCard(appContext);
+                    buildCard(app);
                 }
                 cardBody.setText(TextUtils.isEmpty(fullText) ? "暂无内容" : fullText);
                 if (card.getParent() == null) {
@@ -131,7 +182,7 @@ public final class OverlayManager {
             } catch (Exception ignored) {
             }
             if (appContext != null) {
-                showPill(appContext, compactText);
+                showPill(compactText, false);
             }
         });
     }
@@ -153,6 +204,7 @@ public final class OverlayManager {
             card = null;
             fullText = "";
             compactText = "";
+            captureHintMode = false;
         });
     }
 
@@ -166,14 +218,14 @@ public final class OverlayManager {
         pill.setEllipsize(TextUtils.TruncateAt.END);
         pill.setGravity(Gravity.CENTER);
         pill.setMaxWidth((int) (screenWidth * 0.82f));
-        pill.setPadding(dp(app, 18), dp(app, 8), dp(app, 18), dp(app, 8));
+        pill.setPadding(dp(app, 18), dp(app, 12), dp(app, 18), dp(app, 12));
         GradientDrawable background = new GradientDrawable();
-        background.setColor(0xF0141418);
+        background.setColor(0xFF141418);
         background.setCornerRadius(dp(app, 30));
         background.setStroke(dp(app, 1), 0x33FFFFFF);
         pill.setBackground(background);
         pill.setElevation(dp(app, 10));
-        pill.setOnClickListener(v -> expand(appContext));
+        pill.setOnClickListener(v -> expand());
 
         pillParams = new WindowManager.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -181,11 +233,14 @@ public final class OverlayManager {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                         ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         : WindowManager.LayoutParams.TYPE_PHONE,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                basePillFlags(),
                 PixelFormat.TRANSLUCENT);
         pillParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        // Sit just below the status bar. Do NOT use y=0: on MIUI/HyperOS the
+        // status bar's dynamic island covers the top ~150px and the capsule
+        // would be completely hidden behind it. The "识别中…" hint doesn't
+        // need to hide in the status bar any more, because the capture
+        // pipeline removes overlays before taking a screenshot.
         pillParams.y = statusBarHeight(app) + dp(app, 6);
     }
 
@@ -197,7 +252,7 @@ public final class OverlayManager {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(app, 14), dp(app, 14), dp(app, 14), dp(app, 14));
         GradientDrawable background = new GradientDrawable();
-        background.setColor(0xF0141418);
+        background.setColor(0xFF141418);
         background.setCornerRadius(dp(app, 16));
         background.setStroke(dp(app, 1), 0x33FFFFFF);
         root.setBackground(background);

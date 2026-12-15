@@ -5,10 +5,11 @@
 | 组件 | 作用 |
 | --- | --- |
 | `TriggerActivity` | 应用图标入口；透明 Activity，触发截屏后结束 |
-| `CaptureReceiver` | 接收 TapTap 广播 `com.dsh.screenqa.CAPTURE`，延迟 450ms 后截屏 |
+| `CaptureReceiver` | 接收 TapTap 广播 `com.dsh.screenqa.CAPTURE`，校验发送方与限流后交给 `CapturePipeline` |
 | `ScreenQaTileService` | 控制中心快捷开关 |
-| `ScreenCaptureService` | 无障碍服务；`takeScreenshot()`；读取当前窗口文本 |
-| `QuestionProcessor` | 题型判断、题库匹配、资料检索、模型选择、请求序号控制 |
+| `CapturePipeline` | 统一触发流程：轮询等待文本稳定、回退 OCR、隐藏悬浮窗、重拍重试 |
+| `ScreenCaptureService` | 无障碍服务；`takeScreenshot()`；读取当前窗口及其他应用窗口文本（按屏幕位置排序、过滤网址栏） |
+| `QuestionProcessor` | 判断文本是否像题目、题型判断、题库匹配、资料检索、模型选择、请求序号控制 |
 | `LocalKnowledge` | 读取 `.txt`，解析题库，切段与关键词检索 |
 | `DeepSeekClient` | OpenAI 兼容的 `/chat/completions` 请求 |
 | `OverlayManager` | 顶部胶囊与展开卡片 |
@@ -20,17 +21,19 @@
 TapTap 双击
   → LaunchAppAction 发送广播
   → CaptureReceiver
-  → 450ms 延迟
-  → ScreenCaptureService.capture()
-  → QuestionProcessor.process()
+  → CapturePipeline.start()
+  → 每 120ms 轮询无障碍文本，连续 2 次稳定后交给 QuestionProcessor.processText()
+  → 若约 1.5 秒内没有像题目的文本：隐藏胶囊 → 180ms 后 ScreenCaptureService.capture()
+  → QuestionProcessor.process(bitmap)（OCR 不可用时由 CapturePipeline 重拍，最多 3 次）
 ```
 
 应用图标和快捷开关走相似路径，但不经过广播。
 
 ## 文本来源
 
-1. 优先 `AccessibilityNodeInfo` 树：`ScreenCaptureService.extractText()`。
-2. 文本不足时，回退 ML Kit 中文 OCR（裁剪掉状态栏/导航栏）。
+1. 优先 `AccessibilityNodeInfo` 树：`ScreenCaptureService.extractText()`。会扫描活动窗口及同应用的其他窗口，按屏幕位置排序，并过滤浏览器地址栏/`data:` URI。
+2. 判断文本是否"像题目"（问号、括号/填空、两个以上 A–D 选项、常见设问词等），避免把浏览器工具栏误当题目；不像时回退 OCR。
+3. OCR 回退：先隐藏悬浮胶囊再截屏，裁剪掉状态栏/导航栏，灰度 + 对比度增强并放大 1.6 倍；不够用再以 2.2 倍重试一次。
 
 这样能避免 OCR 把选项字母、标点、专有名词认错。
 
@@ -49,13 +52,15 @@ TapTap 双击
 - 每次 `process()` 生成递增 `requestId`。
 - 只有 `requestId == LATEST_REQUEST` 的回调才能更新胶囊。
 - 旧请求晚到的结果会被丢弃，避免覆盖当前题。
-- 触发后延迟 450ms，等待 WebView/无障碍树稳定。
+- `CapturePipeline` 用 `GENERATION` 序号丢弃过期轮询/截图回调；重复触发时若仍在等待则忽略。
+- 触发后自适应等待：连续两次读到相同文本才发送；页面加载慢时回退 OCR 并重拍，最多 3 次。
 
 ## 悬浮窗
 
 `OverlayManager` 使用 `TYPE_APPLICATION_OVERLAY`：
 
-- 顶部居中、不可聚焦、不拦截触摸。
+- 顶部居中、位于状态栏下方（避开 MIUI 灵动岛）、不可聚焦、不拦截触摸。
+- 截屏前会临时移除胶囊与卡片，避免 OCR 把答案胶囊拍进题目。
 - 胶囊只显示 `答案：` 行。
 - 点击展开完整解析，带关闭按钮。
 

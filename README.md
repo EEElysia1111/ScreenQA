@@ -7,7 +7,8 @@
 ## 功能
 
 - 静默截屏：使用 Android 无障碍服务的 `takeScreenshot()`，不弹系统截图预览。
-- 优先读取无障碍节点文本：WebView 题目直接拿到准确题干/选项；读不到时回退 ML Kit 中文 OCR。
+- 自适应等待 + 自动重试：触发后轮询等待页面稳定（最多约 1.5 秒），识别不到或页面仍在加载时自动重拍重试（最多 3 次）。
+- 优先读取无障碍节点文本：WebView 题目直接拿到准确题干/选项；节点文本不像题目（例如只有浏览器工具栏/网址）或读不到时，隐藏悬浮胶囊后回退 ML Kit 中文 OCR（灰度/对比度增强 + 放大）。
 - 按题型分流模型：
   - 选择题 / 判断题 → `deepseek-chat`
   - 填空题 / 简答题 / 论述题 → `deepseek-reasoner`
@@ -82,11 +83,11 @@ TapTap 双击 / 快捷开关 / 应用图标
         ↓
 CaptureReceiver / TileService / TriggerActivity
         ↓
-ScreenCaptureService（无障碍截屏）
+CapturePipeline（等待页面稳定 / 最多重试 3 次）
         ↓
 QuestionProcessor
-  ├─ 无障碍节点文本（优先）
-  ├─ ML Kit 中文 OCR（回退）
+  ├─ 无障碍节点文本（优先；过滤网址工具栏，判断是否像题目）
+  ├─ ML Kit 中文 OCR（回退；先隐藏胶囊再截屏）
   ├─ LocalKnowledge 题库匹配 / 资料检索
   └─ DeepSeekClient（chat 或 reasoner）
         ↓
@@ -117,7 +118,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 ## 已知限制
 
 - 只支持 Android；iOS 不可用。
-- 复杂公式、图形题、纯图片题 OCR 效果有限。
+- 复杂公式、图形题、纯图片题依赖 OCR，效果有限；图片里的题目会走 OCR 路径。
 - 地方政策、时政等模型本身不知道的知识，正确率取决于模型；可导入资料或使用联网搜索。
 - MIUI/HyperOS 可能冻结后台服务；需要电池无限制、自启动，必要时锁定最近任务。
 - 无障碍文本在页面切换后可能短暂滞后，代码里已加延迟与“只允许最新请求更新”的保护。
@@ -128,7 +129,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 `com.dsh.screenqa.CAPTURE` 是一个导出的广播，用于让 TapTap 补丁触发识题。从 1.0.1 起：
 
-- Android 14 及以上只接受来自 `com.kieronquinn.app.taptap` 的触发，并带 2 秒冷却、每分钟最多 6 次；
+- Android 14 及以上只接受来自 `com.kieronquinn.app.taptap`（或开发自测用的 `com.android.shell`）的触发，并带 1.2 秒冷却、每分钟最多 8 次；
 - Android 11–13 没有可靠的发送方身份 API，**任何应用仍可触发**，请勿在装有不可信应用的设备上开启无障碍。
 
 安全问题请见 [SECURITY.md](SECURITY.md)。

@@ -1,5 +1,7 @@
 package com.dsh.screenqa;
 
+import android.util.Log;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -12,6 +14,8 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 public final class DeepSeekClient {
+
+    private static final String TAG = "ScreenQA";
 
     public interface Callback {
         void onSuccess(String answer);
@@ -29,12 +33,15 @@ public final class DeepSeekClient {
                            final Callback callback) {
         new Thread(() -> {
             HttpURLConnection connection = null;
+            long startMs = System.currentTimeMillis();
             try {
                 String base = baseUrl == null ? "https://api.deepseek.com" : baseUrl.trim();
                 while (base.endsWith("/")) {
                     base = base.substring(0, base.length() - 1);
                 }
                 URL url = new URL(base + "/chat/completions");
+                Log.i(TAG, "deepseek request start model=" + model + " url=" + url
+                        + " questionChars=" + questionText.length());
                 connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("POST");
                 connection.setConnectTimeout(20000);
@@ -81,12 +88,17 @@ public final class DeepSeekClient {
                 }
 
                 int code = connection.getResponseCode();
+                Log.i(TAG, "deepseek response code=" + code + " after "
+                        + (System.currentTimeMillis() - startMs) + "ms");
                 InputStream stream = (code >= 200 && code < 300)
                         ? connection.getInputStream()
                         : connection.getErrorStream();
                 String response = readAll(stream);
+                Log.i(TAG, "deepseek body chars=" + response.length() + " after "
+                        + (System.currentTimeMillis() - startMs) + "ms");
 
                 if (code < 200 || code >= 300) {
+                    Log.w(TAG, "deepseek HTTP error " + code + ": " + trim(response));
                     callback.onError("HTTP " + code + "\n" + trim(response));
                     return;
                 }
@@ -103,9 +115,13 @@ public final class DeepSeekClient {
                 if (content.trim().isEmpty()) {
                     callback.onError("DeepSeek 返回了空内容");
                 } else {
+                    Log.i(TAG, "deepseek answer chars=" + content.length() + " after "
+                            + (System.currentTimeMillis() - startMs) + "ms");
                     callback.onSuccess(content.trim());
                 }
             } catch (Exception e) {
+                Log.e(TAG, "deepseek failed after " + (System.currentTimeMillis() - startMs)
+                        + "ms: " + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
                 callback.onError(e.getClass().getSimpleName() + ": " + e.getMessage());
             } finally {
                 if (connection != null) {
