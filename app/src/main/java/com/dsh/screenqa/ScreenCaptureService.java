@@ -6,6 +6,7 @@ import android.graphics.ColorSpace;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
+import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -18,6 +19,8 @@ import java.util.List;
 import java.util.Set;
 
 public class ScreenCaptureService extends AccessibilityService {
+
+    private static final String TAG = "ScreenQA";
 
     public interface Callback {
         void onBitmap(Bitmap bitmap);
@@ -179,6 +182,84 @@ public class ScreenCaptureService extends AccessibilityService {
                 || name.toLowerCase().contains("launcher");
     }
 
+    /**
+     * Sampled analysis of a captured frame. Accessibility takeScreenshot() does
+     * not fail on FLAG_SECURE windows: it returns an all-black frame instead
+     * (verified on HyperOS / Android 17). Detecting that lets the pipeline skip
+     * pointless OCR attempts and show an accurate message instead of a generic
+     * "no text found" error.
+     *
+     * @return true when the content area is uniformly black, i.e. no visible
+     * content at all (system bars and screen-edge overlays such as the MIUI
+     * sidebar handle are excluded from the sample)
+     */
+    public static boolean isBlackFrame(Bitmap bitmap) {
+        if (bitmap == null) {
+            return false;
+        }
+        final int w = bitmap.getWidth();
+        final int h = bitmap.getHeight();
+        if (w < 8 || h < 8) {
+            return false;
+        }
+        final int xStart = Math.round(w * 0.08f);            // skip side handles
+        final int xEnd = w - Math.round(w * 0.08f);
+        final int yStart = Math.round(h * 0.11f);            // skip status bar
+        final int yEnd = h - Math.round(h * 0.05f);          // skip gesture bar
+        final int[] row = new int[w];
+        int samples = 0;
+        int bright = 0;
+        int dark = 0;
+        for (int y = yStart; y < yEnd; y += 2) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1);
+            for (int x = xStart; x < xEnd; x += 2) {
+                int c = row[x];
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                int lum = (r * 30 + g * 59 + b * 11) / 100;
+                if (lum >= 70) {
+                    bright++;
+                } else if (lum <= 35) {
+                    dark++;
+                }
+                samples++;
+            }
+        }
+        if (samples == 0) {
+            return false;
+        }
+        // No bright pixel at all (< 0.02 % of samples) and >= 99 % near-black.
+        // A dark-themed page with even one short line of text has far more
+        // bright pixels than this, so real content is not misclassified.
+        boolean black = bright * 5000L < samples && dark * 100L >= samples * 99L;
+        if (black) {
+            Log.i(TAG, "frame sample: bright=" + bright + "/" + samples
+                    + " dark=" + dark + " black=" + black);
+        }
+        return black;
+    }
+
+    private static String captureErrorMessage(int errorCode) {
+        switch (errorCode) {
+            case ERROR_TAKE_SCREENSHOT_SECURE_WINDOW:
+                return "当前页面禁止截屏（系统拒绝，错误码 6）。\n"
+                        + "OCR 无法识别这类页面；如果该应用只是防截图、题目文字仍可被无障碍读取，通常还能识别。";
+            case ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT:
+                return "截屏太频繁了，请稍等一秒再试。";
+            case ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS:
+                return "无障碍服务未获得截屏权限，请到系统设置里关闭再重新开启 ScreenQA 无障碍服务。";
+            case ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY:
+                return "系统返回的显示设备无效，无法截屏。";
+            case ERROR_TAKE_SCREENSHOT_INVALID_WINDOW:
+                return "系统返回的窗口无效，无法截屏。";
+            case ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR:
+                return "截屏失败：系统内部错误（错误码 1）。";
+            default:
+                return "系统拒绝截屏，错误码 " + errorCode;
+        }
+    }
+
     public static void capture(Callback callback) {
         ScreenCaptureService service = instance;
         if (service == null) {
@@ -219,7 +300,7 @@ public class ScreenCaptureService extends AccessibilityService {
 
                     @Override
                     public void onFailure(int errorCode) {
-                        callback.onError("系统拒绝截屏，错误码 " + errorCode);
+                        callback.onError(captureErrorMessage(errorCode));
                     }
                 });
     }

@@ -34,6 +34,7 @@ TapTap 双击
 1. 优先 `AccessibilityNodeInfo` 树：`ScreenCaptureService.extractText()`。会扫描活动窗口及同应用的其他窗口，按屏幕位置排序，并过滤浏览器地址栏/`data:` URI。
 2. 判断文本是否"像题目"（问号、括号/填空、两个以上 A–D 选项、常见设问词等），避免把浏览器工具栏误当题目；不像时回退 OCR。
 3. OCR 回退：先隐藏悬浮胶囊再截屏，裁剪掉状态栏/导航栏，灰度 + 对比度增强并放大 1.6 倍；不够用再以 2.2 倍重试一次。
+4. 黑屏检测：`FLAG_SECURE` 页面不会让 `takeScreenshot()` 报错，而是返回全黑画面（Android 17/HyperOS 实测）。`ScreenCaptureService.isBlackFrame()` 采样内容区（排除状态栏/导航栏）判断全黑，命中时跳过 OCR 并重拍，最多 3 次；仍为全黑则提示“当前页面禁止截屏”。`onFailure` 的 1–6 号错误码也会映射成对应中文提示（禁止截屏、太频繁、无截屏权限等）。
 
 这样能避免 OCR 把选项字母、标点、专有名词认错。
 

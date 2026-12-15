@@ -129,6 +129,22 @@ public final class CapturePipeline {
                         bitmap.recycle();
                         return;
                     }
+                    if (ScreenCaptureService.isBlackFrame(bitmap)) {
+                        bitmap.recycle();
+                        Log.i(TAG, "captured frame is all black (FLAG_SECURE?), try="
+                                + captureTries);
+                        if (captureTries < MAX_CAPTURE_TRIES) {
+                            Log.i(TAG, "black frame, retrying capture");
+                            MAIN.postDelayed(() -> scheduleCapture(generation), RETRY_DELAY_MS);
+                        } else {
+                            PENDING.set(false);
+                            OverlayManager.showError(
+                                    "当前页面禁止截屏：系统截到的画面是黑的，无法用 OCR 识别。\n"
+                                            + "如果这个应用只是防截图、题目文字还能被无障碍读取，通常仍可识别；\n"
+                                            + "若它同时屏蔽了无障碍文本（或题目是图片），就只能换用允许截屏的页面了。");
+                        }
+                        return;
+                    }
                     Log.i(TAG, "captured bitmap " + bitmap.getWidth() + "x" + bitmap.getHeight()
                             + " try=" + captureTries);
                     QuestionProcessor.process(appContext, bitmap, () -> {

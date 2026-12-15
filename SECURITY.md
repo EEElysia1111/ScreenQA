@@ -25,7 +25,7 @@
 ## 已知限制
 
 - `com.dsh.screenqa.CAPTURE` 是一个导出广播，用于让 TapTap 补丁触发识题。
-  - **Android 14 及以上**：1.0.1 起只接受来自 `com.kieronquinn.app.taptap`（或开发自测用的 `com.android.shell`）的发送方，并限制 1.2 秒冷却、每分钟最多 8 次。
+  - **Android 14 及以上**：1.0.1 起只接受来自 `com.kieronquinn.app.taptap`（或 `com.android.shell`）的发送方，并限制 1.2 秒冷却、每分钟最多 8 次。ADB 的 `am broadcast` 通常不带发送包名，实测会被拒绝；自测请用 `TriggerActivity`。
   - **Android 11–13**：系统没有提供广播发送方身份，任何应用都可以触发。请勿在装有不可信应用的设备上开启无障碍。
 - `SettingsActivity` 从 1.0.1 起不再导出，只能从应用内部打开。
 

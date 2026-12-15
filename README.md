@@ -119,6 +119,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 - 只支持 Android；iOS 不可用。
 - 复杂公式、图形题、纯图片题依赖 OCR，效果有限；图片里的题目会走 OCR 路径。
+- 禁止截屏的页面（`FLAG_SECURE`）无法用 OCR 识别：系统返回的是黑屏，不是错误。若该应用只是防截图、题目文字仍可被无障碍读取，读屏路径仍能识别（已实测）；若它同时屏蔽无障碍文本，或题目本身是图片，则无法识别。
 - 地方政策、时政等模型本身不知道的知识，正确率取决于模型；可导入资料或使用联网搜索。
 - MIUI/HyperOS 可能冻结后台服务；需要电池无限制、自启动，必要时锁定最近任务。
 - 无障碍文本在页面切换后可能短暂滞后，代码里已加延迟与“只允许最新请求更新”的保护。
@@ -129,7 +130,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 `com.dsh.screenqa.CAPTURE` 是一个导出的广播，用于让 TapTap 补丁触发识题。从 1.0.1 起：
 
-- Android 14 及以上只接受来自 `com.kieronquinn.app.taptap`（或开发自测用的 `com.android.shell`）的触发，并带 1.2 秒冷却、每分钟最多 8 次；
+- Android 14 及以上只接受来自 `com.kieronquinn.app.taptap`（或 `com.android.shell`）的触发，并带 1.2 秒冷却、每分钟最多 8 次；ADB 的 `am broadcast` 通常不带发送包名，实测会被拒绝，自测请用 `TriggerActivity`；
 - Android 11–13 没有可靠的发送方身份 API，**任何应用仍可触发**，请勿在装有不可信应用的设备上开启无障碍。
 
 安全问题请见 [SECURITY.md](SECURITY.md)。
