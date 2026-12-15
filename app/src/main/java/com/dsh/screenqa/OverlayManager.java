@@ -380,29 +380,43 @@ public final class OverlayManager {
     private static String compact(String answer) {
         String text = answer == null ? "" : answer.trim();
         String answerLine = null;
-        for (String line : text.split("\n")) {
-            String value = line.trim();
+        String firstLine = null;
+        for (String rawLine : text.split("\n")) {
+            String value = stripMarkdown(rawLine);
+            if (value.isEmpty()) {
+                continue;
+            }
+            if (firstLine == null) {
+                firstLine = value;
+            }
             if (value.startsWith("答案")) {
                 answerLine = value;
                 break;
             }
-        }
-        if (answerLine != null) {
-            text = answerLine;
-        } else {
-            int newline = text.indexOf('\n');
-            if (newline > 0) {
-                text = text.substring(0, newline);
+            int index = value.indexOf("答案：");
+            if (index < 0) {
+                index = value.indexOf("答案:");
+            }
+            if (index >= 0) {
+                answerLine = value.substring(index);
+                break;
             }
         }
-        text = text.replaceAll("[*_#`>]", "").trim();
-        if (text.isEmpty()) {
-            text = "已出结果 · 点开";
+        String picked = answerLine != null ? answerLine : firstLine;
+        if (picked == null || picked.isEmpty()) {
+            picked = "已出结果 · 点开";
         }
-        if (text.length() > 40) {
-            text = text.substring(0, 40) + "…";
+        if (picked.length() > 40) {
+            picked = picked.substring(0, 40) + "…";
         }
-        return text;
+        return picked;
+    }
+
+    private static String stripMarkdown(String line) {
+        if (line == null) {
+            return "";
+        }
+        return line.replaceAll("[*_#`>]", "").replaceAll("\\s+", " ").trim();
     }
 
     private static int statusBarHeight(Context context) {

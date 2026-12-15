@@ -9,9 +9,9 @@
 | `ScreenQaTileService` | 控制中心快捷开关 |
 | `CapturePipeline` | 统一触发流程：轮询等待文本稳定、回退 OCR、隐藏悬浮窗、重拍重试 |
 | `ScreenCaptureService` | 无障碍服务；`takeScreenshot()`；读取当前窗口及其他应用窗口文本（按屏幕位置排序、过滤网址栏） |
-| `QuestionProcessor` | 判断文本是否像题目、题型判断、题库匹配、资料检索、模型选择、请求序号控制 |
-| `LocalKnowledge` | 读取 `.txt`，解析题库，切段与关键词检索 |
-| `DeepSeekClient` | OpenAI 兼容的 `/chat/completions` 请求 |
+| `QuestionProcessor` | 判断文本是否像题目、题型判断、题库匹配、资料检索、图形题视觉兜底、联网开关、模型选择、请求序号控制 |
+| `LocalKnowledge` | 读取 `.txt`，解析题库，切段与关键词检索（带覆盖率门槛） |
+| `DeepSeekClient` | OpenAI 兼容的 `/chat/completions` 请求；文字 / 视觉两种消息；可附带 DeepSeek 服务端联网搜索工具 |
 | `OverlayManager` | 顶部胶囊与展开卡片 |
 | `SettingsActivity` | API Key、模型、知识库导入、权限入口 |
 
@@ -35,6 +35,7 @@ TapTap 双击
 2. 判断文本是否"像题目"（问号、括号/填空、两个以上 A–D 选项、常见设问词等），避免把浏览器工具栏误当题目；不像时回退 OCR。
 3. OCR 回退：先隐藏悬浮胶囊再截屏，裁剪掉状态栏/导航栏，灰度 + 对比度增强并放大 1.6 倍；不够用再以 2.2 倍重试一次。
 4. 黑屏检测：`FLAG_SECURE` 页面不会让 `takeScreenshot()` 报错，而是返回全黑画面（Android 17/HyperOS 实测）。`ScreenCaptureService.isBlackFrame()` 采样内容区（排除状态栏/导航栏）判断全黑，命中时跳过 OCR 并重拍，最多 3 次；仍为全黑则提示“当前页面禁止截屏”。`onFailure` 的 1–6 号错误码也会映射成对应中文提示（禁止截屏、太频繁、无截屏权限等）。
+5. 图形/图片题视觉路径：题干含“如图/图中/下图/上图/图示/见图/如下表/下表/图1/图①”等，或 OCR 完全读不出时，`QuestionProcessor` 把截图裁掉上下 3.5%、缩到宽 1080、JPEG 82 后以 `image_url`（`detail: high`）发给视觉模型（默认 `deepseek-flash`）；OCR 文本与命中的本地资料作为辅助文字一起发送。视觉失败或回答“信息不足”时回退文字模型；只有 OCR 不可用且 `CapturePipeline` 传了回调时才重拍。
 
 这样能避免 OCR 把选项字母、标点、专有名词认错。
 
@@ -43,10 +44,14 @@ TapTap 双击
 `QuestionProcessor.shouldUseReasoner()`：
 
 - 含“选择题/单选题/多选题/判断题”或至少两个 A/B/C/D 选项 → `deepseek-chat`
-- 含“填空/简答/论述/名词解释”或 `____` → `deepseek-reasoner`
+- 含“填空/简答/论述/名词解释/简述/试述/问答/计算题/解答题/证明题”或 `____` → `deepseek-reasoner`
 - 其余 → `deepseek-chat`
 
-`DeepSeekClient` 对 `reasoner` 不发送 `temperature` 参数；调用失败时回退 `chat`。
+含图形关键词且拿到了截图位图时优先视觉模型（`deepseek-flash`，最多 2048 tokens）。`DeepSeekClient` 对 `reasoner` 不发送 `temperature` 参数；`max_tokens` 为 chat 2048 / reasoner 4096；调用失败时回退 `chat`。
+
+联网搜索：`QuestionProcessor.ask()` 只在**没有本地资料命中**时给请求附带 `tools: [{"type":"deepseek_web_search"}]`（由模型自行决定是否检索），命中本地资料时确定性关闭；DeepSeek 返回 400/422（例如模型不支持工具）时自动去掉 tools 重试一次。
+
+本地资料检索：`LocalKnowledge.retrieve()` 先按题目二元组计算每个片段的覆盖率（`交集 / 题目二元组数`），覆盖率 `< 0.40` 的片段丢弃；题目全文出现在片段中时覆盖率按 0.99 计。没有相关片段时不拼接任何“参考”，避免把无关内容发给模型。
 
 ## 并发与“上一题”问题
 

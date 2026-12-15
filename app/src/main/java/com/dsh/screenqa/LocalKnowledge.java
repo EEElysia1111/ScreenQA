@@ -24,6 +24,8 @@ import java.util.Set;
 public final class LocalKnowledge {
 
     private static final Object LOCK = new Object();
+    /** Minimum share of the question's bigrams that must appear in a chunk. */
+    private static final double MIN_COVER = 0.40;
     private static final List<Qa> QAS = new ArrayList<>();
     private static final List<String> CHUNKS = new ArrayList<>();
     private static String signature = "";
@@ -88,8 +90,22 @@ public final class LocalKnowledge {
                     intersection++;
                 }
             }
+            // Relevance gate: the share of the question's bigrams that actually
+            // appear in this chunk. Without it, any non-KB question still pulls
+            // a few "closest" chunks (e.g. the Python manual) and the model gets
+            // polluted by irrelevant reference text. Measured on the eval set:
+            // KB questions cover >= 0.8, non-KB questions <= 0.33.
+            double cover = intersection / (double) queryGrams.size();
+            boolean exact = normalizedQuestion.length() >= 6
+                    && normalize(chunk).contains(normalizedQuestion);
+            if (exact) {
+                cover = Math.max(cover, 0.99);
+            }
+            if (cover < MIN_COVER) {
+                continue;
+            }
             double score = intersection / Math.sqrt(chunkGrams.size() + 1.0);
-            if (!normalizedQuestion.isEmpty() && normalize(chunk).contains(normalizedQuestion)) {
+            if (exact) {
                 score += 10;
             }
             if (score > 0) {

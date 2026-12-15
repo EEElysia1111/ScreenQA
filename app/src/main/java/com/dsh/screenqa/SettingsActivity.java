@@ -190,6 +190,7 @@ public class SettingsActivity extends Activity {
                 baseInput.getText().toString(),
                 modelInput.getText().toString(),
                 "请回答：1+1 等于几？只回答数字。",
+                false, 1024,
                 new DeepSeekClient.Callback() {
                     @Override
                     public void onSuccess(String answer) {

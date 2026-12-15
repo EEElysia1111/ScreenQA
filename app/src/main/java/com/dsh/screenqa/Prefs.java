@@ -26,6 +26,11 @@ public final class Prefs {
         return get(context).getString("reasoner_model", "deepseek-reasoner");
     }
 
+    /** Vision-capable model used for figure questions / OCR-unusable screenshots. */
+    public static String visionModel(Context context) {
+        return get(context).getString("vision_model", "deepseek-flash");
+    }
+
     public static String baseUrl(Context context) {
         return get(context).getString("base_url", "https://api.deepseek.com");
     }
