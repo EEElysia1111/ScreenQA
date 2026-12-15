@@ -165,6 +165,12 @@ public final class QuestionProcessor {
             return false;
         }
         String t = text.trim();
+        // A question whose option letters are exposed but whose option texts are
+        // not (学习通 homework pages) must NOT win over OCR: the screenshot has
+        // the option texts, this text does not.
+        if (lacksOptionTexts(t)) {
+            return false;
+        }
         int cjk = countCjk(t);
         int digits = countDigits(t);
         boolean questionMark = t.contains("？") || t.contains("?");
@@ -244,6 +250,91 @@ public final class QuestionProcessor {
             }
         }
         return found;
+    }
+
+    /**
+     * True when the text looks like a question whose option letters are exposed
+     * (e.g. "A B C D") while the option texts themselves are missing. Some apps
+     * (学习通 homework pages, for example) render the letter badges as native
+     * TextViews but draw the option text in a custom view that never reaches the
+     * accessibility tree. Sending that partial text to the model only produces
+     * "信息不足"; the screenshot still has the option texts, so the capture
+     * pipeline should fall back to OCR instead.
+     */
+    static boolean lacksOptionTexts(String text) {
+        if (text == null) {
+            return false;
+        }
+        String t = text.trim();
+        if (t.isEmpty()) {
+            return false;
+        }
+        if (countOptionMarkers(t) >= 2) {
+            return false;
+        }
+        // Only scrutinise text that is already question-like; plain prose that
+        // happens to mention standalone letters should not be flagged.
+        if (!t.contains("？") && !t.contains("?") && !hasBlank(t) && countCjk(t) < 8) {
+            return false;
+        }
+        boolean[] seen = new boolean[4];
+        int found = 0;
+        int len = t.length();
+        for (int i = 0; i < len; i++) {
+            int idx = optionIndex(t.charAt(i));
+            if (idx < 0) {
+                continue;
+            }
+            char prev = i > 0 ? t.charAt(i - 1) : ' ';
+            char next = i + 1 < len ? t.charAt(i + 1) : ' ';
+            if (isLatinLetter(prev) || isLatinLetter(next) || isOptionPunct(next)) {
+                continue;
+            }
+            // The letter is part of a bare run only when the next non-space
+            // character is another standalone option letter: "A B C D" or
+            // "A\nB\nC\nD". A letter followed by option text ("A 有氧呼吸…",
+            // "A、入社自愿…") is a real option and is not counted.
+            int j = i + 1;
+            while (j < len && Character.isWhitespace(t.charAt(j))) {
+                j++;
+            }
+            if (j >= len) {
+                continue;
+            }
+            int nextIdx = optionIndex(t.charAt(j));
+            if (nextIdx < 0 || nextIdx == idx) {
+                continue;
+            }
+            char after = j + 1 < len ? t.charAt(j + 1) : ' ';
+            if (isLatinLetter(after) || isOptionPunct(after)) {
+                continue;
+            }
+            if (!seen[idx]) {
+                seen[idx] = true;
+                found++;
+            }
+        }
+        return found >= 3;
+    }
+
+    private static int optionIndex(char c) {
+        switch (c) {
+            case 'A': case 'Ａ': return 0;
+            case 'B': case 'Ｂ': return 1;
+            case 'C': case 'Ｃ': return 2;
+            case 'D': case 'Ｄ': return 3;
+            default: return -1;
+        }
+    }
+
+    private static boolean isLatinLetter(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= 'Ａ' && c <= 'Ｚ') || (c >= 'ａ' && c <= 'ｚ');
+    }
+
+    private static boolean isOptionPunct(char c) {
+        return c == '.' || c == '．' || c == '、' || c == ':' || c == '：'
+                || c == ')' || c == '）';
     }
 
     private static int countCjk(String text) {

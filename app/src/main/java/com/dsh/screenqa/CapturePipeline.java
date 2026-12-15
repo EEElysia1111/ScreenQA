@@ -77,7 +77,12 @@ public final class CapturePipeline {
         }
         nodePolls++;
         String text = ScreenCaptureService.extractText();
-        if (QuestionProcessor.isUsable(text)) {
+        boolean usable = QuestionProcessor.isUsable(text);
+        // Option letters in the tree but no option texts (学习通-style pages):
+        // polling will not make the texts appear, so go to OCR right away — the
+        // screenshot still contains them.
+        boolean missingOptionTexts = !usable && QuestionProcessor.lacksOptionTexts(text);
+        if (usable || missingOptionTexts) {
             if (text.equals(lastNodeText)) {
                 stableCount++;
             } else {
@@ -85,8 +90,13 @@ public final class CapturePipeline {
                 stableCount = 1;
             }
             if (stableCount >= STABLE_READS) {
-                PENDING.set(false);
-                QuestionProcessor.processText(appContext, text);
+                if (usable) {
+                    PENDING.set(false);
+                    QuestionProcessor.processText(appContext, text);
+                } else {
+                    Log.i(TAG, "node text has option letters without option texts, falling back to OCR");
+                    startOcr(generation);
+                }
                 return;
             }
         } else {
