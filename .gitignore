@@ -34,3 +34,8 @@ captures/
 # Python
 __pycache__/
 *.pyc
+
+# Windows portable runtime data (config with API key, KB, logs)
+windows/data/
+windows/build/
+windows/dist/

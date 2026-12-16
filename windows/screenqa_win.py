@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ScreenQA for Windows —— 桌面版快捷识题助手。
+ScreenQA for Windows —— 便携桌面版快捷识题助手。
 
-按全局热键（默认 Ctrl+Alt+Q）截取当前屏幕（光标所在显示器），把截图交给
-DeepSeek 视觉模型（默认 deepseek-flash）读题作答，在屏幕顶部显示可展开的
-答案胶囊。点胶囊展开完整解析，Esc / 右键 / × 关闭。
+特性：
+  * 全局热键截取当前屏幕（光标所在显示器，可改主屏/全部屏幕），把截图交给
+    DeepSeek 视觉模型（默认 deepseek-flash）读题作答，屏幕顶部显示可展开的
+    答案胶囊；点胶囊展开完整解析，Esc / 右键 / × 关闭。
+  * 设置窗口（仿手机版）：API Key / 地址 / 视觉模型 / 联网搜索、热键（可录制）、
+    监控屏幕、卡片宽度 / 最大高度 / 字号、本地知识库（题库匹配 + 资料检索）、
+    开机自启动。关闭窗口后缩到后台，热键继续有效；再次运行会重新打开设置窗口。
+  * 本地知识库：data/kb 目录下的 txt / md 文件。题库每行 `题目<TAB>答案`（也支持
+    | / ｜ / => / -> / 答案：），命中直接返回；普通资料自动切段，按相关度作为
+    参考交给模型作答（不联网搜索）。
+  * 便携：exe（或脚本）旁边的 data/ 放配置、知识库、日志，整个文件夹拷到 U 盘
+    即可随时使用；配置里保存 API Key，请妥善保管 U 盘 / 文件夹。
 
-依赖：Python 3.10+、Pillow、tkinter（Python 官方安装包自带）。
-
-用法：
-  pythonw screenqa_win.py            # 常驻，注册全局热键
-  python  screenqa_win.py --test-image 题目.png   # 对一张图跑一次识别并打印
-  python  screenqa_win.py --hotkey alt+q          # 临时换热键
-
-配置：%USERPROFILE%\\.screenqa\\config.json（首次运行会自动生成模板）。
-隐私：按热键后会把当前显示器的截图发送到配置的 DeepSeek API，仅用于读题。
+依赖：Python 3.10+、Pillow、tkinter（官方安装包自带）。（打包成 exe 后用户无需 Python。）
+运行（源码）：  pythonw screenqa_win.py
+打包：          python -m PyInstaller --onefile --windowed --name ScreenQA ...
+配置：          <程序所在目录>/data/config.json
+隐私：按热键后会把当前显示器的截图发送到配置的 DeepSeek API，仅用于读题作答。
 """
 
 from __future__ import annotations
@@ -28,6 +33,8 @@ import json
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -39,7 +46,7 @@ from pathlib import Path
 try:
     import tkinter as tk
     import tkinter.font as tkfont
-    from tkinter import messagebox
+    from tkinter import filedialog, messagebox
 except Exception as exc:  # pragma: no cover
     print("无法加载 tkinter：%s" % exc)
     raise
@@ -50,24 +57,38 @@ except Exception as exc:  # pragma: no cover
     print("缺少 Pillow：请先运行  python -m pip install pillow  （%s）" % exc)
     raise
 
+try:
+    from knowledge import KnowledgeBase
+except Exception:  # pragma: no cover - 知识库模块缺失时降级
+    KnowledgeBase = None
+
 
 # ---------------------------------------------------------------------------
-# 常量 / 配置
+# 常量 / 便携路径
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ScreenQA"
-CONFIG_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".screenqa"
-CONFIG_PATH = CONFIG_DIR / "config.json"
-LOG_PATH = CONFIG_DIR / "screenqa-win.log"
+APP_VERSION = "1.0.0"
+
+LEGACY_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".screenqa"
+DATA_DIR: Path = Path.cwd() / "data"
+CONFIG_PATH: Path = DATA_DIR / "config.json"
+LOG_PATH: Path = DATA_DIR / "screenqa-win.log"
+KB_DIR: Path = DATA_DIR / "kb"
 
 DEFAULT_CONFIG = {
     "api_key": "",
     "base_url": "https://api.deepseek.com",
     "model": "deepseek-flash",
     "hotkey": "ctrl+alt+q",
-    "monitor": "cursor",   # cursor = 光标所在显示器；primary = 主显示器；all = 全部显示器拼在一起
+    "monitor": "cursor",        # cursor = 光标所在显示器；primary = 主显示器；all = 全部显示器
     "web_search": True,
     "max_width": 1600,
+    "card_width": 820,          # 答案卡片宽度（px）
+    "card_max_height": 0,       # 答案卡片最大高度（px，0 = 自动：屏幕高度 62%）
+    "font_size": 11,            # 答案卡片字号（pt）
+    "kb_enabled": True,
+    "autostart": False,
 }
 
 SYSTEM_PROMPT = (
@@ -95,12 +116,43 @@ SYSTEM_PROMPT = (
     "- 选择题的字母必须与选项原文严格对应，发现不一致要重新核对；多选题把正确选项列全。\n"
     "- 图片里可能有多道题（如 1. 2. 3.），要按顺序逐题作答，每题都以“答案：”开头并给出简要解析。\n"
     "- 若题干或选项因模糊、断行、遮挡而不通顺，结合上下文和选项推断原题，不要因个别字看不清放弃作答；x2、x^2、x² 视为同一含义。\n"
-    "- 若题目涉及时政、地方政策、最新数据、法规、赛事、人物等时效性或冷门信息，且你没有把握，可以使用联网搜索核实后再作答；有把握的普通学科题不必搜索；仍不能确定时明确说明不确定，不要编造。"
+    "- 如果用户消息里带有【本地资料摘录】，优先依据摘录作答，不要联网搜索。\n"
+    "- 没有本地资料时，若题目涉及时政、地方政策、最新数据、法规、赛事、人物等时效性或冷门信息，且你没有把握，可以使用联网搜索核实后再作答；有把握的普通学科题不必搜索；仍不能确定时明确说明不确定，不要编造。"
+)
+
+EXTRACT_PROMPT = (
+    "请把这张电脑屏幕截图里的题目文字完整转录出来（题干、题号、选项等），"
+    "只输出题目文字本身，不要作答、不要解释、不要用 Markdown 代码块。"
+    "若截图里没有题目，只输出：无题目。"
 )
 
 
 class UserError(Exception):
     """可以直接展示给用户的错误。"""
+
+
+def _script_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def init_paths(data_dir=None) -> Path:
+    """确定便携数据目录：<程序目录>/data，可用 --data-dir 或 SCREENQA_DATA_DIR 覆盖。"""
+    global DATA_DIR, CONFIG_PATH, LOG_PATH, KB_DIR
+    if data_dir:
+        DATA_DIR = Path(data_dir).expanduser().resolve()
+    elif os.environ.get("SCREENQA_DATA_DIR"):
+        DATA_DIR = Path(os.environ["SCREENQA_DATA_DIR"]).expanduser().resolve()
+    else:
+        DATA_DIR = _script_dir() / "data"
+    CONFIG_PATH = DATA_DIR / "config.json"
+    LOG_PATH = DATA_DIR / "screenqa-win.log"
+    KB_DIR = DATA_DIR / "kb"
+    return DATA_DIR
+
+
+init_paths()
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +162,7 @@ class UserError(Exception):
 def log(message: str) -> None:
     line = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except Exception:
@@ -124,6 +176,7 @@ def log(message: str) -> None:
 
 def log_exc(where: str) -> None:
     import traceback
+
     log("ERROR in %s:\n%s" % (where, traceback.format_exc().rstrip()))
 
 
@@ -131,22 +184,81 @@ def log_exc(where: str) -> None:
 # 配置
 # ---------------------------------------------------------------------------
 
+def normalize_config(cfg: dict) -> dict:
+    out = dict(DEFAULT_CONFIG)
+    out.update(cfg or {})
+    out["api_key"] = str(out.get("api_key") or "").strip()
+    out["base_url"] = str(out.get("base_url") or DEFAULT_CONFIG["base_url"]).strip().rstrip("/")
+    out["model"] = str(out.get("model") or DEFAULT_CONFIG["model"]).strip()
+    out["hotkey"] = str(out.get("hotkey") or DEFAULT_CONFIG["hotkey"]).strip().lower()
+    if out.get("monitor") not in ("cursor", "primary", "all"):
+        out["monitor"] = "cursor"
+    out["web_search"] = bool(out.get("web_search", True))
+    out["kb_enabled"] = bool(out.get("kb_enabled", True))
+    out["autostart"] = bool(out.get("autostart", False))
+    ranges = (
+        ("max_width", 1600, 800, 2560),
+        ("card_width", 820, 400, 1600),
+        ("card_max_height", 0, 0, 2000),
+        ("font_size", 11, 8, 20),
+    )
+    for key, default, lo, hi in ranges:
+        try:
+            val = int(out.get(key) if out.get(key) is not None else default)
+        except Exception:
+            val = default
+        if key == "card_max_height":
+            val = 0 if val <= 0 else max(200, min(hi, val))
+        else:
+            val = max(lo, min(hi, val))
+        out[key] = val
+    return out
+
+
+def _migrate_legacy_config() -> None:
+    """首次运行：把旧的 %USERPROFILE%\\.screenqa\\config.json（及 kb 目录）迁移到便携目录。"""
+    if CONFIG_PATH.exists():
+        return
+    legacy = LEGACY_DIR / "config.json"
+    if not legacy.exists():
+        return
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        raw = json.loads(legacy.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            return
+        merged = normalize_config(raw)
+        save_config(merged)
+        log("migrated config from %s" % legacy)
+        old_kb = LEGACY_DIR / "kb"
+        if old_kb.is_dir():
+            KB_DIR.mkdir(parents=True, exist_ok=True)
+            for f in old_kb.iterdir():
+                if f.is_file() and f.suffix.lower() in (".txt", ".md", ".text"):
+                    dest = KB_DIR / f.name
+                    if not dest.exists():
+                        shutil.copy2(f, dest)
+    except Exception:
+        log_exc("migrate legacy config")
+
+
 def load_config() -> dict:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    _migrate_legacy_config()
     cfg = dict(DEFAULT_CONFIG)
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         if not CONFIG_PATH.exists():
-            template = dict(DEFAULT_CONFIG)
-            template["api_key"] = ""
-            CONFIG_PATH.write_text(
-                json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+            save_config(cfg)
             log("config template created: %s" % CONFIG_PATH)
         raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             cfg.update(raw)
     except Exception as exc:
         log("config load failed (%s), using defaults" % exc)
+    cfg = normalize_config(cfg)
     env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if env_key:
         cfg["api_key"] = env_key
@@ -156,28 +268,125 @@ def load_config() -> dict:
     env_model = os.environ.get("SCREENQA_MODEL", "").strip()
     if env_model:
         cfg["model"] = env_model
-    cfg["api_key"] = str(cfg.get("api_key") or "").strip()
-    cfg["base_url"] = str(cfg.get("base_url") or DEFAULT_CONFIG["base_url"]).rstrip("/")
-    cfg["model"] = str(cfg.get("model") or DEFAULT_CONFIG["model"]).strip()
-    cfg["hotkey"] = str(cfg.get("hotkey") or DEFAULT_CONFIG["hotkey"]).strip()
-    try:
-        cfg["max_width"] = max(480, int(cfg.get("max_width") or DEFAULT_CONFIG["max_width"]))
-    except Exception:
-        cfg["max_width"] = DEFAULT_CONFIG["max_width"]
-    return cfg
+    return normalize_config(cfg)
+
+
+def save_config(cfg: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(normalize_config(cfg), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    tmp.replace(CONFIG_PATH)
 
 
 # ---------------------------------------------------------------------------
-# Win32：热键 / 显示器 / 光标
+# 开机自启动（启动文件夹快捷方式）
+# ---------------------------------------------------------------------------
+
+def _startup_dir() -> Path:
+    override = os.environ.get("SCREENQA_STARTUP_DIR")
+    if override:
+        return Path(override).expanduser()
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def _autostart_lnk() -> Path:
+    return _startup_dir() / "ScreenQA.lnk"
+
+
+def autostart_target():
+    """返回 (target_exe, arguments, working_dir)。"""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        return str(exe), "--minimized", str(exe.parent)
+    exe = Path(sys.executable).resolve()
+    pythonw = exe.with_name("pythonw.exe")
+    if not pythonw.exists():
+        pythonw = exe
+    return str(pythonw), '"%s" --minimized' % Path(__file__).resolve(), str(_script_dir())
+
+
+def is_autostart_enabled() -> bool:
+    """快捷方式存在，且指向当前运行方式（源码 pythonw / 打包 exe）才算已开启。"""
+    try:
+        lnk = _autostart_lnk()
+        if not lnk.exists():
+            return False
+        target, _args, _workdir = autostart_target()
+        ps = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$sc = $ws.CreateShortcut(%s); "
+            "Write-Output ($sc.TargetPath + '|' + $sc.Arguments)"
+            % _ps_quote(str(lnk))
+        )
+        encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", encoded],
+            capture_output=True, text=True, timeout=20, creationflags=flags,
+        )
+        out = (proc.stdout or "").strip()
+        if proc.returncode != 0 or "|" not in out:
+            return False
+        actual_target, actual_args = out.split("|", 1)
+        same_target = actual_target.strip().lower() == target.lower()
+        has_minimized = "--minimized" in actual_args.lower()
+        return same_target and has_minimized
+    except Exception:
+        return False
+
+
+def set_autostart(enabled: bool):
+    """创建/删除启动快捷方式。返回 (ok, message)。"""
+    lnk = _autostart_lnk()
+    try:
+        if not enabled:
+            if lnk.exists():
+                lnk.unlink()
+            return True, "已关闭开机自启动"
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+        target, args, workdir = autostart_target()
+        ps = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$sc = $ws.CreateShortcut(%s); "
+            "$sc.TargetPath = %s; $sc.Arguments = %s; $sc.WorkingDirectory = %s; "
+            "$sc.WindowStyle = 1; $sc.Description = 'ScreenQA'; $sc.Save()"
+            % (
+                _ps_quote(str(lnk)),
+                _ps_quote(target),
+                _ps_quote(args),
+                _ps_quote(workdir),
+            )
+        )
+        encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", encoded],
+            capture_output=True, text=True, timeout=30, creationflags=flags,
+        )
+        if proc.returncode != 0 or not lnk.exists():
+            detail = (proc.stderr or proc.stdout or "").strip()[:200]
+            return False, "无法创建启动快捷方式：%s" % (detail or "未知错误")
+        return True, "已开启开机自启动"
+    except Exception as exc:
+        log_exc("set_autostart")
+        return False, "设置开机自启动失败：%s" % exc
+
+
+def _ps_quote(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+# ---------------------------------------------------------------------------
+# Win32：DPI / 热键 / 显示器 / 光标
 # ---------------------------------------------------------------------------
 
 def enable_dpi_awareness() -> None:
-    """让 GetSystemMetrics / GetCursorPos / ImageGrab 都使用物理像素。
-
-    不做这一步时，在 125% / 150% 缩放的多显示器里，GetSystemMetrics 和
-    GetCursorPos 返回的是被虚拟化的逻辑坐标，而 ImageGrab 抓的是物理像素，
-    截屏会只抓到屏幕左上角的一部分。（在 150% 缩放的 2560x1600 上实测过。）
-    """
+    """让 GetSystemMetrics / GetCursorPos / ImageGrab 都使用物理像素。"""
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
         return
@@ -199,6 +408,7 @@ MONITORENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HMONITOR, wt.HDC, ctypes.P
 WM_HOTKEY = 0x0312
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
+WM_APP_RELOAD = 0x8000 + 1
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -255,6 +465,7 @@ user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
 user32.DispatchMessageW.restype = LRESULT
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -265,6 +476,8 @@ user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
 user32.GetMonitorInfoW.restype = wt.BOOL
 user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowW.restype = wt.HWND
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyWindow.restype = wt.BOOL
 
 HOTKEY_CLASS = "ScreenQAWinHotkey"
 HOTKEY_ID = 1
@@ -296,7 +509,7 @@ def parse_hotkey(spec: str):
             mods |= MOD_WIN
         elif part in _VK_NAMES:
             vk = _VK_NAMES[part]
-        elif len(part) == 1 and (part.isalnum()):
+        elif len(part) == 1 and part.isalnum():
             vk = ord(part.upper())
         elif re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", part):
             vk = 0x70 + int(part[1:]) - 1
@@ -329,20 +542,29 @@ def hotkey_label(spec: str) -> str:
 
 
 class HotkeyListener(threading.Thread):
-    """在独立线程里注册全局热键并跑消息循环；按到热键时调用 on_hotkey()。"""
+    """独立线程注册全局热键并跑消息循环；支持运行时 reload() 切换热键。"""
 
     def __init__(self, hotkey: str, on_hotkey, on_ready, on_error):
         super().__init__(name="screenqa-hotkey", daemon=True)
         self.hotkey = hotkey
+        self._pending_spec = None
         self._on_hotkey = on_hotkey
         self._on_ready = on_ready
         self._on_error = on_error
         self.hwnd = None
         self._proc_ref = None
 
+    def reload(self, new_spec: str) -> None:
+        self._pending_spec = (new_spec or "").strip().lower()
+        if self.hwnd:
+            try:
+                user32.PostMessageW(self.hwnd, WM_APP_RELOAD, 0, 0)
+            except Exception:
+                log_exc("hotkey reload post")
+        # 若线程还没建好窗口，初始注册会读到 _pending_spec
+
     def run(self):  # noqa: D401
         try:
-            mods, vk = parse_hotkey(self.hotkey)
             hinst = kernel32.GetModuleHandleW(None)
             wc = WNDCLASSW()
             wc.style = 0
@@ -362,17 +584,10 @@ class HotkeyListener(threading.Thread):
             if not hwnd:
                 raise OSError("CreateWindowExW failed (err=%s)" % ctypes.get_last_error())
             self.hwnd = hwnd
-            if not user32.RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
-                err = ctypes.get_last_error()
-                if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
-                    self._on_error(
-                        "热键 %s 已被其他程序占用。\n请修改 %s 里的 hotkey（例如 \"ctrl+alt+j\"），保存后重新打开 ScreenQA。"
-                        % (hotkey_label(self.hotkey), CONFIG_PATH)
-                    )
-                else:
-                    self._on_error("热键 %s 注册失败（错误码 %s）。" % (hotkey_label(self.hotkey), err))
-                return
-            self._on_ready()
+            if self._pending_spec:
+                self.hotkey = self._pending_spec
+                self._pending_spec = None
+            self._register_current()
             msg = wt.MSG()
             while True:
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
@@ -387,6 +602,58 @@ class HotkeyListener(threading.Thread):
             except Exception:
                 pass
 
+    def _register_current(self) -> bool:
+        try:
+            mods, vk = parse_hotkey(self.hotkey)
+        except ValueError as exc:
+            self._on_error("配置里的热键 %r 不合法：%s\n请在设置窗口里重新设置热键后保存。" % (self.hotkey, exc))
+            return False
+        if not user32.RegisterHotKey(self.hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
+            err = ctypes.get_last_error()
+            if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
+                self._on_error(
+                    "热键 %s 已被其他程序占用。\n请在设置窗口里换一个组合（例如 ctrl+alt+j）后点「保存并应用」。"
+                    % hotkey_label(self.hotkey)
+                )
+            else:
+                self._on_error("热键 %s 注册失败（错误码 %s）。" % (hotkey_label(self.hotkey), err))
+            return False
+        self._on_ready(self.hotkey)
+        return True
+
+    def _reload_now(self) -> None:
+        spec = (self._pending_spec or "").strip().lower()
+        self._pending_spec = None
+        if not spec or spec == self.hotkey:
+            self._on_ready(self.hotkey)
+            return
+        try:
+            mods, vk = parse_hotkey(spec)
+        except ValueError as exc:
+            self._on_error("热键不合法：%s（例：ctrl+alt+q）" % exc)
+            return
+        old = self.hotkey
+        user32.UnregisterHotKey(self.hwnd, HOTKEY_ID)
+        if user32.RegisterHotKey(self.hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
+            self.hotkey = spec
+            self._on_ready(spec)
+            return
+        err = ctypes.get_last_error()
+        # 恢复旧热键
+        try:
+            om, ov = parse_hotkey(old)
+            user32.RegisterHotKey(self.hwnd, HOTKEY_ID, om | MOD_NOREPEAT, ov)
+        except Exception:
+            pass
+        if err == 1409:
+            self._on_error(
+                "热键 %s 已被其他程序占用，保留原热键 %s。" % (hotkey_label(spec), hotkey_label(old))
+            )
+        else:
+            self._on_error(
+                "热键 %s 注册失败（错误码 %s），保留原热键 %s。" % (hotkey_label(spec), err, hotkey_label(old))
+            )
+
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
             try:
@@ -394,8 +661,15 @@ class HotkeyListener(threading.Thread):
             except Exception:
                 log_exc("on_hotkey")
             return 0
+        if msg == WM_APP_RELOAD:
+            try:
+                self._reload_now()
+            except Exception:
+                log_exc("reload hotkey")
+            return 0
         if msg == WM_CLOSE:
-            user32.DestroyWindow(hwnd) if hasattr(user32, "DestroyWindow") else None
+            user32.DestroyWindow(hwnd)
+            user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -407,8 +681,50 @@ class HotkeyListener(threading.Thread):
             pass
 
 
+# 让第二个实例唤起已有实例的设置窗口
+SHOW_EVENT_NAME = "Local\\ScreenQA-Windows-Show"
+
+
+def signal_show() -> bool:
+    try:
+        kernel32.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+        kernel32.OpenEventW.restype = wt.HANDLE
+        kernel32.SetEvent.argtypes = [wt.HANDLE]
+        kernel32.SetEvent.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        handle = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+        if handle:
+            kernel32.SetEvent(handle)
+            kernel32.CloseHandle(handle)
+            return True
+    except Exception:
+        log_exc("signal_show")
+    return False
+
+
+def _show_event_loop(stop_event: threading.Event, on_show) -> None:
+    try:
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+        kernel32.CreateEventW.restype = wt.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.WaitForSingleObject.restype = wt.DWORD
+        handle = kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+        if not handle:
+            return
+        while not stop_event.is_set():
+            ret = kernel32.WaitForSingleObject(handle, 500)
+            if ret == 0:
+                try:
+                    on_show()
+                except Exception:
+                    log_exc("show event")
+        kernel32.CloseHandle(handle)
+    except Exception:
+        log_exc("show event thread")
+
+
 def list_monitors():
-    """返回每个显示器的矩形 (left, top, right, bottom)，虚拟屏坐标。"""
+    """返回每个显示器的矩形 (left, top, right, bottom)，物理像素。"""
     found = []
 
     def _cb(hmon, hdc, lprect, lparam):
@@ -453,7 +769,6 @@ def pick_monitor_rect(mode: str):
         w = user32.GetSystemMetrics(SM_CXSCREEN)
         h = user32.GetSystemMetrics(SM_CYSCREEN)
         return (0, 0, w, h)
-    # cursor: 光标所在显示器
     pos = cursor_pos()
     if pos:
         x, y = pos
@@ -496,7 +811,7 @@ def _post_json(url: str, api_key: str, payload: dict, timeout: float = 90.0):
             "Authorization": "Bearer " + api_key,
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "ScreenQA-Windows/1.0",
+            "User-Agent": "ScreenQA-Windows/%s" % APP_VERSION,
         },
         method="POST",
     )
@@ -518,39 +833,31 @@ class ApiError(Exception):
         super().__init__("HTTP %d: %s" % (status, self.body[:300]))
 
 
-def ask_deepseek(cfg: dict, image_b64: str, image_size, timeout: float = 90.0):
-    """把截图交给视觉模型，返回 (answer, usage)。"""
+def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
+              timeout: float = 90.0, thinking=None, vision: bool = False):
+    """调用 /chat/completions，返回 (content, finish_reason, usage)。
+
+    * 带 tools 时若接口返回 400/422，自动去掉 tools 重试一次（兼容不支持联网搜索的模型）。
+    * thinking={"type":"disabled"} 可关闭思考（deepseek-flash 默认开启）。
+    """
     api_key = (cfg.get("api_key") or "").strip()
     if not api_key:
         raise UserError(
-            "还没有配置 API Key。\n请编辑 %s，把 api_key 填成你的 DeepSeek API Key，保存后再按热键。"
-            % CONFIG_PATH
+            "还没有配置 API Key。\n双击打开 ScreenQA 设置窗口 → 填写「API Key」→ 点「保存并应用」。"
         )
-    base = str(cfg.get("base_url") or "https://api.deepseek.com").rstrip("/")
-    model = str(cfg.get("model") or "deepseek-flash").strip()
-    w, h = image_size
-    user_content = [
-        {"type": "text", "text": "这是当前电脑屏幕的截图（%dx%d），请找出其中的题目并作答。" % (w, h)},
-        {
-            "type": "image_url",
-            "image_url": {"url": "data:image/jpeg;base64," + image_b64, "detail": "high"},
-        },
-    ]
+    base = str(cfg.get("base_url") or DEFAULT_CONFIG["base_url"]).rstrip("/")
+    model = str(cfg.get("model") or DEFAULT_CONFIG["model"]).strip()
+    url = base + "/chat/completions"
     body = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        # 注意：deepseek-flash 的 thinking 默认开启，reasoning 也计入 max_tokens。
-        # 之前用 2048，复杂桌面截图会把额度全花在思考上、content 为空（finish=length）。
-        "max_tokens": 4096,
+        "messages": messages,
+        "max_tokens": int(max_tokens),
         "stream": False,
     }
     if "reasoner" not in model.lower():
         body["temperature"] = 0.0
-    tools = [{"type": "deepseek_web_search"}] if cfg.get("web_search", True) else None
-    url = base + "/chat/completions"
+    if thinking:
+        body["thinking"] = thinking
 
     def parse(data):
         choice = (data.get("choices") or [{}])[0]
@@ -583,26 +890,90 @@ def ask_deepseek(cfg: dict, image_b64: str, image_size, timeout: float = 90.0):
             msg = err.get("message") if isinstance(err, dict) else str(err)
             raise UserError("DeepSeek 返回错误：%s" % msg)
         log(
-            "deepseek model=%s tools=%s usage=%s finish=%s"
+            "deepseek model=%s vision=%s tools=%s thinking=%s max_tokens=%s usage=%s finish=%s"
             % (
                 model,
+                vision,
                 "tools" in payload,
+                (payload.get("thinking") or {}).get("type", "-"),
+                payload.get("max_tokens"),
                 json.dumps(data.get("usage") or {}, ensure_ascii=False),
                 ((data.get("choices") or [{}])[0].get("finish_reason")),
             )
         )
         return parse(data)
 
-    content, finish, usage = run()
+    return run()
+
+
+def ask_vision(cfg: dict, image_b64: str, image_size, reference: str = "",
+               allow_search=None, max_tokens: int = 4096, timeout: float = 90.0):
+    """把截图交给视觉模型作答，返回 (answer, usage)。reference 非空时作为参考、且不联网。"""
+    w, h = image_size
+    user_text = "这是当前电脑屏幕的截图（%dx%d），请找出其中的题目并作答。" % (w, h)
+    if reference:
+        user_text += "\n\n【本地资料摘录（可能相关，若无关请忽略）】\n" + reference
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64," + image_b64, "detail": "high"},
+                },
+            ],
+        },
+    ]
+    if allow_search is None:
+        allow_search = bool(cfg.get("web_search", True))
+    if reference:
+        allow_search = False  # 有本地资料时确定性不联网
+    tools = [{"type": "deepseek_web_search"}] if allow_search else None
+    content, finish, usage = call_chat(
+        cfg, messages, tools=tools, max_tokens=max_tokens, timeout=timeout, vision=True
+    )
     if not content and finish == "length":
         # thinking 把 max_tokens 全用完了：关掉思考再要一次答案（至少能把题答出来）
         log("empty content with finish=length (thinking used up max_tokens); retry with thinking disabled")
-        content, finish, usage = run({"thinking": {"type": "disabled"}})
+        content, finish, usage = call_chat(
+            cfg, messages, tools=tools, max_tokens=max_tokens, timeout=timeout,
+            thinking={"type": "disabled"}, vision=True,
+        )
     if not content:
         if finish == "length":
             raise UserError("回答被长度限制截断了，请再试一次。")
         raise UserError("DeepSeek 返回了空内容。")
     return content, usage
+
+
+def extract_question_text(cfg: dict, image_b64: str, image_size, timeout: float = 60.0) -> str:
+    """第一遍：只把截图里的题目文字转录出来（供本地知识库匹配）。"""
+    w, h = image_size
+    messages = [
+        {"role": "system", "content": "你是 OCR 文字提取器，只做文字转录，不答题、不解释。"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": EXTRACT_PROMPT},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64," + image_b64, "detail": "high"},
+                },
+            ],
+        },
+    ]
+    content, _finish, _usage = call_chat(
+        cfg, messages, tools=None, max_tokens=1600, timeout=timeout,
+        thinking={"type": "disabled"}, vision=True,
+    )
+    content = (content or "").strip()
+    content = re.sub(r"^```[a-zA-Z]*\s*", "", content)
+    content = re.sub(r"\s*```$", "", content).strip()
+    if content in ("无题目", "无题目。", "没有题目", "没有题目。"):
+        return ""
+    return content
 
 
 def friendly_error(exc: Exception) -> str:
@@ -611,9 +982,11 @@ def friendly_error(exc: Exception) -> str:
     if isinstance(exc, ApiError):
         detail = exc.body.strip().replace("\n", " ")[:300]
         if exc.status == 401:
-            return "API Key 无效或已失效（HTTP 401）。请检查 %s。" % CONFIG_PATH
+            return "API Key 无效或已失效（HTTP 401）。请打开设置窗口检查「API Key」。"
         if exc.status == 402:
             return "DeepSeek 账户余额不足（HTTP 402）。"
+        if exc.status == 404:
+            return "接口地址不对（HTTP 404）。请检查设置里的「API 地址」（默认 https://api.deepseek.com）。"
         if exc.status == 429:
             return "请求太频繁或额度受限（HTTP 429），稍等再试。"
         if exc.status >= 500:
@@ -622,7 +995,7 @@ def friendly_error(exc: Exception) -> str:
     if isinstance(exc, urllib.error.URLError):
         return "网络错误：%s。请检查网络/代理后重试。" % (exc.reason,)
     if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
-        return "请求超时（%.0f 秒），请检查网络后重试。" % 90
+        return "请求超时，请检查网络后重试。"
     return "识别失败：%s" % exc
 
 
@@ -659,44 +1032,223 @@ def compact_text(text: str) -> str:
     return pick or "已出结果 · 点开"
 
 
+def format_kb_answer(answer: str) -> str:
+    """本地题库命中时的答案文本。"""
+    a = (answer or "").strip()
+    if not re.match(r"^答案\s*[：:]", a):
+        a = "答案：" + a
+    return a + "\n\n（来自本地题库）"
+
+
+# ---------------------------------------------------------------------------
+# 知识库 & 答题流水线
+# ---------------------------------------------------------------------------
+
+def open_kb():
+    if KnowledgeBase is None:
+        return None
+    try:
+        KB_DIR.mkdir(parents=True, exist_ok=True)
+        return KnowledgeBase(str(KB_DIR))
+    except Exception:
+        log_exc("open_kb")
+        return None
+
+
+def kb_file_name(item) -> str:
+    if isinstance(item, dict):
+        return str(item.get("name") or "")
+    return str(item)
+
+
+def kb_stats(kb) -> dict:
+    """返回 {"files": [...], "qas": int, "chunks": int}；模块不可用时给出空值。"""
+    info = {"files": [], "qas": 0, "chunks": 0}
+    if kb is None:
+        return info
+    try:
+        ensure = getattr(kb, "ensure", None)
+        if callable(ensure):
+            ensure()
+    except Exception:
+        log_exc("kb ensure")
+    try:
+        info["files"] = list(kb.file_list() or [])
+    except Exception:
+        log_exc("kb file_list")
+    try:
+        qas = getattr(kb, "qas", None)
+        if callable(qas):
+            info["qas"] = len(qas() or [])
+    except Exception:
+        pass
+    try:
+        chunks = getattr(kb, "chunks", None)
+        if callable(chunks):
+            info["chunks"] = len(chunks() or [])
+    except Exception:
+        pass
+    return info
+
+
+def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=None):
+    """核心答题流程（热键 worker 与 --test-image 复用）。返回 (answer_text, meta)。
+
+    * 无本地知识库：一次视觉调用，按配置联网搜索。
+    * 有本地知识库：先视觉转录题目（不思考、不联网）→ 题库匹配命中直接返回；
+      否则检索资料片段作为参考再视觉作答（不联网）。
+    """
+    def stage(text):
+        if on_stage is not None:
+            try:
+                on_stage(text)
+            except Exception:
+                pass
+
+    meta = {"kb": False, "source": "model", "usage": None}
+    has_kb = False
+    if cfg.get("kb_enabled", True) and kb is not None:
+        try:
+            has_kb = bool(kb.has_content())
+        except Exception:
+            log_exc("kb has_content")
+    meta["kb"] = has_kb
+
+    if has_kb:
+        stage("读取题目…")
+        qtext = ""
+        try:
+            qtext = extract_question_text(cfg, image_b64, image_size)
+        except Exception as exc:
+            log("kb extract failed: %s" % friendly_error(exc))
+        qtext = (qtext or "").strip()
+        log("kb extract chars=%d head=%r" % (len(qtext), qtext[:60].replace("\n", " ")))
+        if len(qtext) >= 6:
+            qa = None
+            try:
+                qa = kb.match(qtext)
+            except Exception:
+                log_exc("kb match")
+            if qa:
+                question, answer = qa[0], qa[1]
+                log("kb match: q=%r -> a=%r" % (str(question)[:50], str(answer)[:80]))
+                meta["source"] = "qa"
+                return format_kb_answer(answer), meta
+            ref = ""
+            try:
+                ref = kb.retrieve(qtext, 4, 2500) or ""
+            except Exception:
+                log_exc("kb retrieve")
+            if ref:
+                log("kb retrieve chars=%d" % len(ref))
+                meta["source"] = "ref"
+                stage("DeepSeek 解题中…")
+                answer, usage = ask_vision(cfg, image_b64, image_size, reference=ref)
+                meta["usage"] = usage
+                return answer, meta
+            log("kb miss (no qa match, no reference)")
+        else:
+            log("kb extract too short, skip knowledge")
+
+    stage("DeepSeek 解题中…")
+    answer, usage = ask_vision(cfg, image_b64, image_size)
+    meta["usage"] = usage
+    return answer, meta
+
+
 # ---------------------------------------------------------------------------
 # 界面
 # ---------------------------------------------------------------------------
 
 BG = "#141418"
+CARD_BG = "#1B1B22"
+CARD_BORDER = "#2E2E38"
+FIELD_BG = "#26262F"
 BG_BTN = "#2A2A33"
+BG_BTN_HOVER = "#3A3A45"
+ACCENT = "#8FA8FF"
+ACCENT_BTN = "#4F6BED"
+ACCENT_BTN_HOVER = "#617CFF"
+DANGER = "#F0736A"
+OK = "#5FD38D"
 FG = "#F2F2F7"
+FG_BODY = "#E4E4EE"
 FG_DIM = "#9A9AA6"
 FONT_FAMILY = "Microsoft YaHei UI"
+MONITOR_LABELS = ["光标所在屏幕", "主屏", "全部屏幕"]
+MONITOR_TO_MODE = {"光标所在屏幕": "cursor", "主屏": "primary", "全部屏幕": "all"}
+MODE_TO_MONITOR = {v: k for k, v in MONITOR_TO_MODE.items()}
+SETTINGS_W, SETTINGS_H = 800, 900
 
 
 class ScreenQAApp:
-    def __init__(self, cfg: dict):
-        self.cfg = cfg
+    def __init__(self, cfg: dict, show_window: bool = True):
+        self.cfg = normalize_config(cfg)
+        self._show_on_start = show_window
         self.root = tk.Tk()
         self.root.withdraw()
-        self.root.title(APP_NAME)
+        self.root.title("ScreenQA — 设置")
+        self.root.configure(bg=BG)
         self.queue: "queue.Queue[tuple]" = queue.Queue()
         self.state = "idle"  # idle / busy / shown
         self.full_text = ""
         self.card_visible = False
-        self._overlay_rect = None  # 本次截屏所在显示器的物理矩形 (left, top, right, bottom)
+        self._overlay_rect = None
+        self._drag_off = None
+        self._saving_hotkey = False
         self._gen = 0
         self._copy_reset_job = None
+        self._alive = False
+        self._stop_event = threading.Event()
         self._listener = None
-        self._build_ui()
+        self.kb = None
+        self._kb_files = []
+        self._recording = None
+        self._apply_icon()
+        self._build_overlay()
+        self._build_settings()
+        self._apply_overlay_style()
         self._listener = HotkeyListener(
-            cfg["hotkey"],
+            self.cfg["hotkey"],
             self._enqueue_hotkey,
-            lambda: self.queue.put(("hotkey_ready",)),
+            lambda spec: self.queue.put(("hotkey_ready", spec)),
             lambda msg: self.queue.put(("hotkey_error", msg)),
         )
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(40, self._poll_queue)
+        self.root.update_idletasks()
+        self._center_settings()
+        self._refresh_kb()
 
-    # ---- UI 构建 ----
-    def _build_ui(self):
-        # 顶部胶囊
+    # ---- 图标 / 窗口位置 ----
+    def _apply_icon(self):
+        try:
+            base = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else _script_dir()
+            candidates = [
+                base / "assets" / "screenqa.ico",
+                _script_dir() / "assets" / "screenqa.ico",
+            ]
+            for icon in candidates:
+                if icon.exists():
+                    self.root.iconbitmap(default=str(icon))
+                    break
+        except Exception:
+            pass
+
+    def _center_settings(self):
+        try:
+            w, h = SETTINGS_W, SETTINGS_H
+            sw = user32.GetSystemMetrics(SM_CXSCREEN)
+            sh = user32.GetSystemMetrics(SM_CYSCREEN)
+            x = max(0, (sw - w) // 2)
+            y = max(20, (sh - h) // 2 - 20)
+            self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            self.root.minsize(680, 560)
+        except Exception:
+            self.root.geometry("%dx%d" % (SETTINGS_W, SETTINGS_H))
+
+    # ---- 悬浮胶囊 / 卡片 ----
+    def _build_overlay(self):
         self.pill = tk.Toplevel(self.root)
         self.pill.withdraw()
         self.pill.overrideredirect(True)
@@ -713,7 +1265,6 @@ class ScreenQAApp:
             widget.bind("<Escape>", lambda _e: self.hide_all())
         self.pill.bind("<Escape>", lambda _e: self.hide_all())
 
-        # 展开卡片
         self.card = tk.Toplevel(self.root)
         self.card.withdraw()
         self.card.overrideredirect(True)
@@ -722,18 +1273,24 @@ class ScreenQAApp:
         outer.pack(fill="both", expand=True)
         header = tk.Frame(outer, bg=BG)
         header.pack(fill="x", padx=20, pady=(14, 4))
-        tk.Label(header, text="DeepSeek 解析", bg=BG, fg=FG, font=(FONT_FAMILY, 13, "bold")).pack(
-            side="left"
+        title_lbl = tk.Label(
+            header, text="DeepSeek 解析", bg=BG, fg=FG, font=(FONT_FAMILY, 13, "bold")
         )
-        # pack(side="right") 先建的在最右：× 最右，视觉顺序为「复制 收起 ×」
+        title_lbl.pack(side="left")
+        # 拖动标题栏移动卡片（仿 Android 可拖动头部）
+        for widget in (header, title_lbl):
+            widget.bind("<ButtonPress-1>", self._card_drag_start, add="+")
+            widget.bind("<B1-Motion>", self._card_drag_move, add="+")
+        # pack(side="right") 先建的在最右：× 最右，视觉顺序为「复制 设置 收起 ×」
         self._mk_btn(header, "×", self.hide_all)
         self._mk_btn(header, "收起", self.collapse_card)
+        self._mk_btn(header, "设置", self.show_settings)
         self.copy_btn = self._mk_btn(header, "复制", self._copy_text)
         self.card_text = tk.Text(
             outer,
             wrap="word",
             bg=BG,
-            fg="#E9E9F2",
+            fg=FG_BODY,
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -769,9 +1326,692 @@ class ScreenQAApp:
         )
         btn.pack(side="right", padx=(6, 0))
         btn.bind("<Button-1>", lambda _e: command())
-        btn.bind("<Enter>", lambda _e: btn.configure(bg="#3A3A45"))
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=BG_BTN_HOVER))
         btn.bind("<Leave>", lambda _e: btn.configure(bg=BG_BTN))
         return btn
+
+    def _apply_overlay_style(self):
+        try:
+            fs = int(self.cfg.get("font_size") or 11)
+            self.card_text.configure(font=(FONT_FAMILY, fs), spacing3=max(3, fs // 3))
+            self.pill_label.configure(font=(FONT_FAMILY, max(11, fs + 1)))
+        except Exception:
+            pass
+
+    def _card_drag_start(self, event):
+        try:
+            self._drag_off = (event.x_root - self.card.winfo_x(), event.y_root - self.card.winfo_y())
+        except Exception:
+            self._drag_off = None
+
+    def _card_drag_move(self, event):
+        if not self._drag_off:
+            return
+        try:
+            x = event.x_root - self._drag_off[0]
+            y = event.y_root - self._drag_off[1]
+            self.card.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+
+    # ---- 设置窗口 ----
+    def _build_settings(self):
+        root = self.root
+        # 顶部标题
+        header = tk.Frame(root, bg=BG)
+        header.pack(fill="x", padx=26, pady=(18, 6))
+        tk.Label(header, text="ScreenQA", bg=BG, fg=FG, font=(FONT_FAMILY, 20, "bold")).pack(side="left")
+        tk.Label(
+            header, text="Windows 桌面版 v%s" % APP_VERSION, bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 10)
+        ).pack(side="left", padx=(10, 0), pady=(9, 0), anchor="s")
+        self.hotkey_status = tk.Label(header, text="", bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="e")
+        self.hotkey_status.pack(side="right", pady=(8, 0))
+
+        # 底部固定操作栏
+        bottom = tk.Frame(root, bg=BG)
+        bottom.pack(side="bottom", fill="x", padx=26, pady=(8, 14))
+        self.status_label = tk.Label(
+            bottom, text="", bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w", justify="left",
+            wraplength=470,
+        )
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self._button(bottom, "保存并应用", self.save_settings, kind="accent").pack(side="right")
+        self._button(bottom, "退出程序", self.quit, kind="danger").pack(side="right", padx=(0, 10))
+
+        # 滚动区域
+        scroll_wrap = tk.Frame(root, bg=BG)
+        scroll_wrap.pack(fill="both", expand=True, padx=(26, 12), pady=(4, 0))
+        self.canvas = tk.Canvas(scroll_wrap, bg=BG, highlightthickness=0, bd=0)
+        vsb = tk.Scrollbar(
+            scroll_wrap, orient="vertical", command=self.canvas.yview, width=10,
+            bg=BG, troughcolor=BG, activebackground=BG_BTN, highlightthickness=0, bd=0, relief="flat",
+        )
+        self.canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y", padx=(2, 0), pady=4)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self._inner_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind(
+            "<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        )
+        self.canvas.bind(
+            "<Configure>", lambda e: self.canvas.itemconfigure(self._inner_id, width=e.width)
+        )
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        tk.Label(
+            self.inner,
+            text="按全局热键截图 → DeepSeek 视觉读题 → 屏幕顶部胶囊显示答案；点胶囊展开解析。",
+            bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w",
+        ).pack(fill="x", padx=4, pady=(0, 10))
+
+        self._build_api_section()
+        self._build_trigger_section()
+        self._build_kb_section()
+        self._build_startup_section()
+
+        tk.Label(
+            self.inner,
+            text="数据目录：%s   ·   日志：data\\screenqa-win.log   ·   关闭本窗口后仍在后台运行"
+            % str(DATA_DIR),
+            bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w", wraplength=700, justify="left",
+        ).pack(fill="x", padx=4, pady=(4, 16))
+
+    def _on_mousewheel(self, event):
+        try:
+            if event.widget.winfo_toplevel() is not self.root:
+                return
+            if isinstance(event.widget, (tk.Listbox, tk.Text)):
+                return
+            self.canvas.yview_scroll(int(-event.delta / 120), "units")
+        except Exception:
+            pass
+
+    def _section(self, title):
+        card = tk.Frame(self.inner, bg=CARD_BG, highlightbackground=CARD_BORDER, highlightthickness=1)
+        card.pack(fill="x", padx=4, pady=(0, 12))
+        tk.Label(
+            card, text=title, bg=CARD_BG, fg=ACCENT, font=(FONT_FAMILY, 11, "bold"), anchor="w",
+        ).pack(fill="x", padx=18, pady=(12, 4))
+        body = tk.Frame(card, bg=CARD_BG)
+        body.pack(fill="x", padx=18, pady=(0, 12))
+        return body
+
+    def _row(self, parent, label, make_widget, label_width=12, ipady=4):
+        row = tk.Frame(parent, bg=CARD_BG)
+        row.pack(fill="x", pady=5)
+        tk.Label(
+            row, text=label, bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=label_width,
+            anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        widget = make_widget(row)
+        widget.pack(side="left", fill="x", expand=True, ipady=ipady)
+        return row
+
+    def _hint(self, parent, text, padx=0):
+        lbl = tk.Label(
+            parent, text=text, bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w",
+            justify="left", wraplength=680,
+        )
+        lbl.pack(fill="x", padx=(padx, 4), pady=(3, 2))
+        return lbl
+
+    def _entry(self, parent, var, width=30, show=None):
+        return tk.Entry(
+            parent, textvariable=var, width=width, show=show or "", bg=FIELD_BG, fg=FG,
+            insertbackground=FG, relief="flat", highlightthickness=1, highlightbackground=CARD_BORDER,
+            highlightcolor=ACCENT, font=(FONT_FAMILY, 10), bd=0, selectbackground=ACCENT_BTN,
+            selectforeground="#FFFFFF",
+        )
+
+    def _spin(self, parent, var, lo, hi, step=1, width=8):
+        return tk.Spinbox(
+            parent, from_=lo, to=hi, increment=step, textvariable=var, width=width, justify="center",
+            bg=FIELD_BG, fg=FG, buttonbackground=BG_BTN, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=CARD_BORDER, highlightcolor=ACCENT,
+            font=(FONT_FAMILY, 10), bd=0,
+        )
+
+    def _option_menu(self, parent, var, labels):
+        om = tk.OptionMenu(parent, var, *labels)
+        om.configure(
+            bg=FIELD_BG, fg=FG, activebackground=BG_BTN, activeforeground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=CARD_BORDER, font=(FONT_FAMILY, 10),
+            width=14, anchor="w", cursor="hand2", bd=0,
+        )
+        om["menu"].configure(
+            bg=FIELD_BG, fg=FG, activebackground=ACCENT_BTN, activeforeground="#FFFFFF",
+            font=(FONT_FAMILY, 10), bd=0, activeborderwidth=0,
+        )
+        return om
+
+    def _check(self, parent, text, var):
+        return tk.Checkbutton(
+            parent, text=text, variable=var, bg=CARD_BG, fg=FG, selectcolor=FIELD_BG,
+            activebackground=CARD_BG, activeforeground=FG, highlightthickness=0, bd=0,
+            font=(FONT_FAMILY, 10), cursor="hand2", anchor="w",
+        )
+
+    def _button(self, parent, text, command, kind="normal"):
+        if kind == "accent":
+            bg, fg, hover = ACCENT_BTN, "#FFFFFF", ACCENT_BTN_HOVER
+        elif kind == "danger":
+            bg, fg, hover = "#3A2323", "#F9B3AE", "#4A2B2B"
+        else:
+            bg, fg, hover = BG_BTN, FG, BG_BTN_HOVER
+        btn = tk.Button(
+            parent, text=text, command=command, bg=bg, fg=fg, activebackground=hover,
+            activeforeground=fg, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=(FONT_FAMILY, 10), padx=14, pady=6,
+        )
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover))
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=bg))
+        return btn
+
+    def _build_api_section(self):
+        body = self._section("API 接口")
+        self.var_api_key = tk.StringVar(value=self.cfg.get("api_key", ""))
+        self.var_base_url = tk.StringVar(value=self.cfg.get("base_url", DEFAULT_CONFIG["base_url"]))
+        self.var_model = tk.StringVar(value=self.cfg.get("model", DEFAULT_CONFIG["model"]))
+        self.var_web_search = tk.BooleanVar(value=bool(self.cfg.get("web_search", True)))
+        self.var_show_key = tk.BooleanVar(value=False)
+
+        key_row = tk.Frame(body, bg=CARD_BG)
+        key_row.pack(fill="x", pady=5)
+        tk.Label(
+            key_row, text="API Key", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self.entry_api_key = self._entry(key_row, self.var_api_key, show="*")
+        self.entry_api_key.pack(side="left", fill="x", expand=True, ipady=4)
+        tk.Checkbutton(
+            key_row, text="显示", variable=self.var_show_key, command=self._toggle_key_show,
+            bg=CARD_BG, fg=FG_DIM, selectcolor=FIELD_BG, activebackground=CARD_BG,
+            activeforeground=FG, highlightthickness=0, bd=0, font=(FONT_FAMILY, 9), cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+        self._hint(body, "保存后存在程序旁边的 data\\config.json 里；请不要把含 Key 的文件夹发给别人。")
+
+        self._row(body, "API 地址", lambda row: self._entry(row, self.var_base_url))
+        model_row = tk.Frame(body, bg=CARD_BG)
+        model_row.pack(fill="x", pady=5)
+        tk.Label(
+            model_row, text="视觉模型", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self._entry(model_row, self.var_model, width=22).pack(side="left", ipady=4)
+        self._hint(body, "deepseek-flash 支持图片；deepseek-v4-pro 不支持图片输入，不要填它。")
+
+        self._row(
+            body, "联网搜索",
+            lambda row: self._check(row, "允许在需要时联网搜索", self.var_web_search),
+            ipady=0,
+        )
+        self._hint(body, "时效、地方政策、最新数据类题目模型可自行决定是否搜索；普通学科题通常不搜。")
+
+        conn_row = tk.Frame(body, bg=CARD_BG)
+        conn_row.pack(fill="x", pady=(6, 0))
+        self.conn_btn = self._button(conn_row, "测试连接", self.test_connection)
+        self.conn_btn.pack(side="left")
+        self.conn_status = tk.Label(
+            conn_row, text="未测试", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w",
+        )
+        self.conn_status.pack(side="left", padx=(10, 0))
+
+    def _build_trigger_section(self):
+        body = self._section("触发与显示")
+        self.var_hotkey = tk.StringVar(value=self.cfg.get("hotkey", DEFAULT_CONFIG["hotkey"]))
+        self.var_monitor = tk.StringVar(value=MODE_TO_MONITOR.get(self.cfg.get("monitor"), "光标所在屏幕"))
+        self.var_card_width = tk.StringVar(value=str(self.cfg.get("card_width", 820)))
+        self.var_card_max_height = tk.StringVar(value=str(self.cfg.get("card_max_height", 0)))
+        self.var_font_size = tk.StringVar(value=str(self.cfg.get("font_size", 11)))
+
+        hk_row = tk.Frame(body, bg=CARD_BG)
+        hk_row.pack(fill="x", pady=5)
+        tk.Label(
+            hk_row, text="全局热键", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self._entry(hk_row, self.var_hotkey, width=16).pack(side="left", ipady=4)
+        self._button(hk_row, "录制", self.record_hotkey).pack(side="left", padx=(8, 0))
+        self._hint(body, "例：ctrl+alt+q / ctrl+shift+k / alt+f8（至少一个 ctrl/alt/shift/win 修饰键）。"
+                        "也可以直接在上面的输入框里手动改。")
+
+        self._row(body, "监控屏幕", lambda row: self._option_menu(row, self.var_monitor, MONITOR_LABELS), ipady=2)
+        self._hint(body, "默认抓「光标所在屏幕」；有多个显示器时，想抓哪块就把鼠标移到哪块再按热键。")
+
+        w_row = tk.Frame(body, bg=CARD_BG)
+        w_row.pack(fill="x", pady=5)
+        tk.Label(
+            w_row, text="卡片宽度", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self._spin(w_row, self.var_card_width, 400, 1600, 20).pack(side="left", ipady=3)
+        tk.Label(w_row, text="px（400–1600，默认 820）", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9)).pack(
+            side="left", padx=(10, 0)
+        )
+
+        h_row = tk.Frame(body, bg=CARD_BG)
+        h_row.pack(fill="x", pady=5)
+        tk.Label(
+            h_row, text="最大高度", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self._spin(h_row, self.var_card_max_height, 0, 2000, 50).pack(side="left", ipady=3)
+        tk.Label(h_row, text="px（0 = 自动：屏幕高度的 62%；200–2000）", bg=CARD_BG, fg=FG_DIM,
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 0))
+
+        f_row = tk.Frame(body, bg=CARD_BG)
+        f_row.pack(fill="x", pady=5)
+        tk.Label(
+            f_row, text="答案字号", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self._spin(f_row, self.var_font_size, 8, 20, 1).pack(side="left", ipady=3)
+        tk.Label(f_row, text="pt（8–20，默认 11）", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9)).pack(
+            side="left", padx=(10, 0)
+        )
+        self._hint(body, "「窗口大小」指的是屏幕顶部答案卡片/胶囊的尺寸：宽度、最大高度和字号。改完点「保存并应用」生效。")
+
+    def _build_kb_section(self):
+        body = self._section("本地知识库")
+        self.var_kb_enabled = tk.BooleanVar(value=bool(self.cfg.get("kb_enabled", True)))
+        self._row(
+            body, "启用知识库",
+            lambda row: self._check(row, "启用本地知识库", self.var_kb_enabled),
+            ipady=0,
+        )
+        self._hint(body, "先匹配题库，命中直接返回；未命中时把相关资料片段作为参考交给模型（参考时不联网）。")
+        self.kb_status = tk.Label(
+            body, text="", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w", justify="left",
+            wraplength=640,
+        )
+        self.kb_status.pack(fill="x", pady=(4, 4))
+
+        list_wrap = tk.Frame(body, bg=CARD_BG)
+        list_wrap.pack(fill="x", pady=(2, 6))
+        self.kb_list = tk.Listbox(
+            list_wrap, height=4, bg=FIELD_BG, fg=FG, selectbackground="#3D4A8A", selectforeground=FG,
+            highlightthickness=1, highlightbackground=CARD_BORDER, bd=0, font=(FONT_FAMILY, 10),
+            activestyle="none", exportselection=False,
+        )
+        self.kb_list.pack(fill="x", expand=True)
+        kb_btns = tk.Frame(body, bg=CARD_BG)
+        kb_btns.pack(fill="x", pady=(0, 4))
+        self._button(kb_btns, "导入文件…", self.import_kb_files).pack(side="left")
+        self._button(kb_btns, "删除选中", self.delete_kb_selected).pack(side="left", padx=(8, 0))
+        self._button(kb_btns, "打开文件夹", self.open_kb_folder).pack(side="left", padx=(8, 0))
+        self._button(kb_btns, "刷新", self.refresh_kb_clicked).pack(side="left", padx=(8, 0))
+        self._hint(
+            body,
+            "题库：每行一题，`题目<TAB>答案`、`题目|答案`、`题目=>答案` 或 `题目 答案：xxx`，命中后直接返回\n"
+            "资料：任意 .txt / .md 文件，自动切段检索，命中后作为参考交给模型作答\n"
+            "文件保存在程序旁边的 data\\kb 文件夹里，会跟着 U 盘一起拷走；支持中文文件名",
+        )
+
+    def _build_startup_section(self):
+        body = self._section("启动与后台")
+        self.var_autostart = tk.BooleanVar(value=is_autostart_enabled())
+        self._row(
+            body, "开机自启动",
+            lambda row: self._check(row, "登录后自动在后台启动", self.var_autostart),
+            ipady=0,
+        )
+        self._hint(
+            body,
+            "· 关闭本窗口（×）只是隐藏到后台，热键继续有效；要完全退出请点下方「退出程序」。\n"
+            "· 再次双击 ScreenQA.exe（或再次运行本程序）会重新打开这个设置窗口。\n"
+            "· 整个文件夹（ScreenQA.exe + data\\）可以拷到 U 盘里随时使用；换电脑后记得重新勾选开机自启动。",
+        )
+
+    def _toggle_key_show(self):
+        self.entry_api_key.configure(show="" if self.var_show_key.get() else "*")
+
+    def _refresh_kb(self):
+        self.kb = open_kb()
+        info = kb_stats(self.kb)
+        self._kb_files = info["files"]
+        try:
+            self.kb_list.delete(0, "end")
+            for item in info["files"]:
+                name = kb_file_name(item)
+                if isinstance(item, dict) and item.get("size") is not None:
+                    self.kb_list.insert("end", "%s   (%s B)" % (name, item.get("size")))
+                else:
+                    self.kb_list.insert("end", name)
+        except Exception:
+            log_exc("refresh kb list")
+        if KnowledgeBase is None:
+            text = "知识库模块 knowledge.py 缺失，知识库不可用。"
+        elif not info["files"]:
+            text = "知识库为空：点「导入文件…」，或把 .txt / .md 放到 data\\kb 文件夹（路径：%s）" % str(KB_DIR)
+        else:
+            text = "已加载 %d 个文件 · 题库 %d 条 · 资料 %d 段%s" % (
+                len(info["files"]), info["qas"], info["chunks"],
+                "" if self.cfg.get("kb_enabled", True) else "（当前未启用）",
+            )
+        try:
+            self.kb_status.configure(text=text)
+        except Exception:
+            pass
+
+    def refresh_kb_clicked(self):
+        self.kb = open_kb()
+        if self.kb is not None and hasattr(self.kb, "reload"):
+            try:
+                self.kb.reload()
+            except Exception:
+                log_exc("kb reload")
+        self._refresh_kb()
+        self._set_status("知识库已刷新", "ok")
+
+    def import_kb_files(self):
+        try:
+            paths = filedialog.askopenfilenames(
+                parent=self.root, title="选择知识库文件（.txt / .md）",
+                filetypes=[("文本文件", "*.txt *.md *.text"), ("所有文件", "*.*")],
+            )
+        except Exception:
+            paths = ()
+        if not paths:
+            return
+        try:
+            KB_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            self._set_status("无法创建知识库目录：%s" % exc, "error")
+            return
+        added = 0
+        for p in paths:
+            try:
+                src = Path(p)
+                if not src.is_file():
+                    continue
+                dest = KB_DIR / src.name
+                idx = 2
+                while dest.exists():
+                    dest = KB_DIR / ("%s (%d)%s" % (src.stem, idx, src.suffix))
+                    idx += 1
+                shutil.copy2(src, dest)
+                added += 1
+            except Exception:
+                log_exc("import kb file")
+        log("kb import: %d file(s)" % added)
+        self._refresh_kb()
+        self._set_status("已导入 %d 个文件到知识库 ✓" % added if added else "没有导入任何文件", "ok" if added else "error")
+
+    def delete_kb_selected(self):
+        try:
+            selection = list(self.kb_list.curselection())
+        except Exception:
+            selection = []
+        if not selection:
+            self._set_status("请先在列表里选中要删除的文件", "error")
+            return
+        removed = 0
+        for idx in sorted(selection, reverse=True):
+            if 0 <= idx < len(self._kb_files):
+                name = kb_file_name(self._kb_files[idx])
+                if not name:
+                    continue
+                try:
+                    target = (KB_DIR / name).resolve()
+                    if str(target).lower().startswith(str(KB_DIR.resolve()).lower()) and target.is_file():
+                        target.unlink()
+                        removed += 1
+                    else:
+                        log("refuse to delete outside kb dir: %s" % name)
+                except Exception:
+                    log_exc("delete kb file")
+        log("kb delete: %d file(s)" % removed)
+        self._refresh_kb()
+        if removed:
+            self._set_status("已删除 %d 个文件" % removed, "ok")
+        else:
+            self._set_status("没有删除任何文件", "error")
+
+    def open_kb_folder(self):
+        try:
+            KB_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(KB_DIR))
+        except Exception as exc:
+            self._set_status("无法打开知识库文件夹：%s" % exc, "error")
+
+    # ---- 热键录制 ----
+    def record_hotkey(self):
+        if self._recording is not None:
+            try:
+                self._recording.destroy()
+            except Exception:
+                pass
+        dlg = tk.Toplevel(self.root)
+        self._recording = dlg
+        dlg.title("录制热键")
+        dlg.configure(bg=BG)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        w, h = 460, 190
+        try:
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - w) // 2)
+            y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - h) // 2)
+            dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        except Exception:
+            dlg.geometry("%dx%d" % (w, h))
+        tk.Label(dlg, text="请按下新的热键组合", bg=BG, fg=FG, font=(FONT_FAMILY, 13, "bold")).pack(
+            pady=(22, 6)
+        )
+        self._rec_label = tk.Label(dlg, text="等待按键…", bg=BG, fg=ACCENT, font=(FONT_FAMILY, 11))
+        self._rec_label.pack(pady=(0, 4))
+        tk.Label(
+            dlg, text="至少包含一个 ctrl / alt / shift 修饰键；按 Esc 取消", bg=BG, fg=FG_DIM,
+            font=(FONT_FAMILY, 9),
+        ).pack(pady=(0, 8))
+
+        def on_key(event):
+            sym = event.keysym
+            low = sym.lower()
+            state = int(getattr(event, "state", 0))
+            mods = []
+            if state & 0x0004:
+                mods.append("ctrl")
+            if (state & 0x20000) or (state & 0x0008):
+                mods.append("alt")
+            if state & 0x0001:
+                mods.append("shift")
+            if state & 0x0040:
+                mods.append("win")
+            if low in ("control_l", "control_r", "alt_l", "alt_r", "shift_l", "shift_r",
+                       "win_l", "win_r", "super_l", "super_r", "meta_l", "meta_r",
+                       "caps_lock", "num_lock"):
+                names = []
+                if state & 0x0004:
+                    names.append("Ctrl")
+                if (state & 0x20000) or (state & 0x0008):
+                    names.append("Alt")
+                if state & 0x0001:
+                    names.append("Shift")
+                self._rec_label.configure(text="已按：" + ("+".join(names) if names else "修饰键") + " …")
+                return
+            if low in ("escape",):
+                self._close_recording()
+                return
+            key = None
+            if len(low) == 1 and low.isalnum():
+                key = low
+            elif re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", low):
+                key = low
+            else:
+                special = {
+                    "space": "space", "tab": "tab", "return": "enter", "enter": "enter",
+                    "backspace": "backspace", "delete": "delete", "insert": "insert",
+                    "home": "home", "end": "end", "prior": "pageup", "next": "pagedown",
+                    "left": "left", "up": "up", "right": "right", "down": "down",
+                    "pause": "pause", "print": "printscreen", "printscreen": "printscreen",
+                }
+                key = special.get(low)
+            if not key:
+                self._rec_label.configure(text="不支持的键，请换字母 / 数字 / F 键")
+                return
+            spec = "+".join(mods + [key])
+            try:
+                parse_hotkey(spec)
+            except ValueError as exc:
+                self._rec_label.configure(text=str(exc))
+                return
+            self.var_hotkey.set(spec)
+            self._close_recording()
+
+        dlg.bind("<KeyPress>", on_key)
+        dlg.protocol("WM_DELETE_WINDOW", self._close_recording)
+        dlg.focus_force()
+        try:
+            dlg.after(100, dlg.focus_force)
+        except Exception:
+            pass
+
+    def _close_recording(self):
+        dlg = self._recording
+        self._recording = None
+        try:
+            if dlg is not None:
+                try:
+                    dlg.grab_release()
+                except Exception:
+                    pass
+                dlg.destroy()
+        except Exception:
+            pass
+
+    # ---- 表单 / 保存 / 测试 ----
+    def _collect_form(self) -> dict:
+        try:
+            card_width = int(str(self.var_card_width.get()).strip())
+            max_h = int(str(self.var_card_max_height.get()).strip() or "0")
+            font_size = int(str(self.var_font_size.get()).strip())
+        except ValueError:
+            raise ValueError("卡片宽度 / 最大高度 / 字号请填写整数")
+        if not (400 <= card_width <= 1600):
+            raise ValueError("卡片宽度应在 400–1600 之间")
+        if max_h != 0 and not (200 <= max_h <= 2000):
+            raise ValueError("最大高度应为 0（自动）或 200–2000 之间")
+        if not (8 <= font_size <= 20):
+            raise ValueError("字号应在 8–20 之间")
+        cfg = dict(self.cfg)
+        cfg.update(
+            {
+                "api_key": self.var_api_key.get().strip(),
+                "base_url": self.var_base_url.get().strip() or DEFAULT_CONFIG["base_url"],
+                "model": self.var_model.get().strip() or DEFAULT_CONFIG["model"],
+                "web_search": bool(self.var_web_search.get()),
+                "hotkey": self.var_hotkey.get().strip().lower(),
+                "monitor": MONITOR_TO_MODE.get(self.var_monitor.get(), "cursor"),
+                "card_width": card_width,
+                "card_max_height": max_h,
+                "font_size": font_size,
+                "kb_enabled": bool(self.var_kb_enabled.get()),
+                "autostart": bool(self.var_autostart.get()),
+            }
+        )
+        return normalize_config(cfg)
+
+    def save_settings(self):
+        try:
+            cfg = self._collect_form()
+        except ValueError as exc:
+            self._set_status("保存失败：%s" % exc, "error")
+            return
+        if not cfg["api_key"]:
+            self._set_status("API Key 还是空的：请先填写再保存（否则按热键会提示未配置）", "error")
+            return
+        try:
+            parse_hotkey(cfg["hotkey"])
+        except ValueError as exc:
+            self._set_status("热键不合法：%s（例：ctrl+alt+q）" % exc, "error")
+            return
+        # 开机自启动
+        want = bool(cfg["autostart"])
+        actual = is_autostart_enabled()
+        if want != actual:
+            ok, msg = set_autostart(want)
+            if not ok:
+                self.var_autostart.set(actual)
+                self._set_status(msg, "error")
+                return
+            log("autostart=%s (%s)" % (want, msg))
+        cfg["autostart"] = want
+        try:
+            save_config(cfg)
+        except Exception as exc:
+            self._set_status("保存配置失败：%s" % exc, "error")
+            return
+        old_hotkey = str(self.cfg.get("hotkey") or "").strip().lower()
+        self.cfg = cfg
+        self._apply_overlay_style()
+        self._refresh_kb()
+        self._set_status("已保存并应用 ✓", "ok")
+        log(
+            "settings saved: hotkey=%s model=%s monitor=%s web_search=%s card_width=%s "
+            "card_max_height=%s font_size=%s kb_enabled=%s autostart=%s api_key=%s"
+            % (
+                cfg["hotkey"], cfg["model"], cfg["monitor"], cfg["web_search"],
+                cfg["card_width"], cfg["card_max_height"], cfg["font_size"],
+                cfg["kb_enabled"], cfg["autostart"], "set" if cfg["api_key"] else "missing",
+            )
+        )
+        if old_hotkey != cfg["hotkey"]:
+            self._saving_hotkey = True
+            self._set_status("已保存，正在切换热键…", "info")
+            self._listener.reload(cfg["hotkey"])
+
+    def test_connection(self):
+        try:
+            cfg = self._collect_form()
+        except ValueError as exc:
+            self._set_status("无法测试：%s" % exc, "error")
+            return
+        try:
+            parse_hotkey(cfg["hotkey"])
+        except ValueError as exc:
+            self._set_status("热键不合法：%s" % exc, "error")
+            return
+        if not cfg["api_key"]:
+            self._set_status("请先填写 API Key", "error")
+            return
+        self.conn_btn.configure(state="disabled")
+        self.conn_status.configure(text="正在测试…", fg=FG_DIM)
+        self._set_status("正在测试 API 连接…", "info")
+
+        def worker():
+            try:
+                t0 = time.time()
+                messages = [{"role": "user", "content": "请只回答：OK"}]
+                content, finish, usage = call_chat(
+                    cfg, messages, tools=None, max_tokens=64, timeout=30.0,
+                    thinking={"type": "disabled"},
+                )
+                ms = (time.time() - t0) * 1000
+                self.queue.put(("conn_ok", ms, (content or "").strip()[:20]))
+            except Exception as exc:
+                log_exc("test_connection")
+                self.queue.put(("conn_err", friendly_error(exc)))
+
+        threading.Thread(target=worker, name="screenqa-conn-test", daemon=True).start()
+
+    # ---- 状态栏 ----
+    def _set_status(self, text: str, kind: str = "info"):
+        color = {"ok": OK, "error": DANGER, "info": FG_DIM}.get(kind, FG_DIM)
+        try:
+            self.status_label.configure(text=text, fg=color)
+        except Exception:
+            pass
+        try:
+            self.conn_status  # noqa: B018 - 确保已构建
+        except Exception:
+            pass
+
+    def _set_hotkey_status(self, text: str, kind: str = "info"):
+        color = {"ok": OK, "error": DANGER, "info": FG_DIM}.get(kind, FG_DIM)
+        try:
+            self.hotkey_status.configure(text=text, fg=color)
+        except Exception:
+            pass
 
     # ---- 线程 → 主线程消息 ----
     def _enqueue_hotkey(self):
@@ -785,16 +2025,29 @@ class ScreenQAApp:
                 if kind == "hotkey":
                     self.trigger()
                 elif kind == "hotkey_ready":
-                    log("hotkey registered: %s" % hotkey_label(self.cfg["hotkey"]))
+                    spec = item[1] if len(item) > 1 else self.cfg.get("hotkey")
+                    log("hotkey registered: %s" % hotkey_label(spec))
+                    self._set_hotkey_status("热键生效中：%s" % hotkey_label(spec), "ok")
+                    if self.state == "busy" or self._is_saving_hotkey():
+                        self._set_status("热键已生效：%s ✓" % hotkey_label(spec), "ok")
+                    self._saving_hotkey = False
                 elif kind == "hotkey_error":
-                    log("hotkey error: %s" % item[1])
-                    self._show_fatal(item[1])
+                    msg = item[1] if len(item) > 1 else "热键不可用"
+                    log("hotkey error: %s" % msg.replace("\n", " "))
+                    self._set_hotkey_status("热键未生效，请在下方更换", "error")
+                    self._set_status(msg, "error")
+                    self._saving_hotkey = False
+                    if not self.root.winfo_viewable():
+                        self.show_settings()
+                elif kind == "show_settings":
+                    self.show_settings()
                 elif kind == "thinking":
                     gen = item[1]
                     if len(item) > 2 and item[2]:
                         self._overlay_rect = item[2]
+                    text = item[3] if len(item) > 3 else "DeepSeek 解题中…"
                     if gen == self._gen and self.state == "busy":
-                        self._show_pill("DeepSeek 解题中…")
+                        self._show_pill(text)
                 elif kind == "answer":
                     gen, answer = item[1], item[2]
                     if gen != self._gen:
@@ -808,12 +2061,25 @@ class ScreenQAApp:
                     if gen != self._gen:
                         continue
                     self._show_error(message)
+                elif kind == "conn_ok":
+                    ms, reply = item[1], item[2]
+                    self.conn_btn.configure(state="normal")
+                    self.conn_status.configure(text="连接正常（%.0f ms）" % ms, fg=OK)
+                    self._set_status("API 连接正常 ✓ 返回：%s" % (reply or "OK"), "ok")
+                    log("connection ok %.0fms reply=%r" % (ms, reply))
+                elif kind == "conn_err":
+                    self.conn_btn.configure(state="normal")
+                    self.conn_status.configure(text="连接失败", fg=DANGER)
+                    self._set_status("连接失败：%s" % item[1], "error")
         except queue.Empty:
             pass
         except Exception:
             log_exc("poll_queue")
         if self._alive:
             self.root.after(40, self._poll_queue)
+
+    def _is_saving_hotkey(self):
+        return getattr(self, "_saving_hotkey", False)
 
     # ---- 热键触发 ----
     def trigger(self):
@@ -824,7 +2090,6 @@ class ScreenQAApp:
         gen = self._gen
         self.state = "busy"
         self.full_text = ""
-        # 截屏前先藏起悬浮窗，避免把胶囊/卡片拍进题目
         self.pill.withdraw()
         self.card.withdraw()
         self.card_visible = False
@@ -838,13 +2103,21 @@ class ScreenQAApp:
     def _worker(self, gen: int):
         try:
             time.sleep(0.16)
+            cfg = dict(self.cfg)
             t0 = time.time()
-            b64, size, nbytes, rect = capture_screen(self.cfg)
-            log("captured %dx%d jpeg=%d bytes rect=%s (%.0fms)" % (size[0], size[1], nbytes, rect, (time.time() - t0) * 1000))
-            self.queue.put(("thinking", gen, rect))
+            b64, size, nbytes, rect = capture_screen(cfg)
+            log("captured %dx%d jpeg=%d bytes rect=%s (%.0fms)" % (
+                size[0], size[1], nbytes, rect, (time.time() - t0) * 1000))
+            self.queue.put(("thinking", gen, rect, "识别中…"))
+            kb = None
+            if cfg.get("kb_enabled", True):
+                kb = open_kb()
             t1 = time.time()
-            answer, usage = ask_deepseek(self.cfg, b64, size)
-            log("answer chars=%d in %.0fms" % (len(answer), (time.time() - t1) * 1000))
+            answer, meta = answer_for_capture(
+                cfg, b64, size, kb,
+                on_stage=lambda text: self.queue.put(("thinking", gen, rect, text)),
+            )
+            log("answer chars=%d in %.0fms source=%s" % (len(answer), (time.time() - t1) * 1000, meta.get("source")))
             self.queue.put(("answer", gen, answer))
         except Exception as exc:
             log_exc("worker")
@@ -878,7 +2151,6 @@ class ScreenQAApp:
         log("error shown: %s" % message.replace("\n", " "))
 
     def _overlay_bounds(self):
-        """本次截屏所在显示器的物理矩形 (left, top, width, height)。"""
         rect = self._overlay_rect
         if rect and len(rect) == 4:
             left, top, right, bottom = rect
@@ -904,8 +2176,9 @@ class ScreenQAApp:
 
     def _place_card(self):
         left, top, sw, sh = self._overlay_bounds()
-        width = min(820, sw - 80)
-        font = tkfont.Font(family=FONT_FAMILY, size=11)
+        width = min(int(self.cfg.get("card_width") or 820), sw - 80)
+        width = max(320, width)
+        font = tkfont.Font(family=FONT_FAMILY, size=int(self.cfg.get("font_size") or 11))
         inner = max(200, width - 64)
         lines = 0
         for paragraph in (self.full_text or "").splitlines():
@@ -918,7 +2191,12 @@ class ScreenQAApp:
             lines += max(1, (total + inner - 1) // inner)
         line_h = font.metrics("linespace") + 6
         text_h = max(2, min(26, lines)) * line_h + 12
-        height = min(int(sh * 0.62), 58 + text_h + 34)
+        cap_h = int(self.cfg.get("card_max_height") or 0)
+        if cap_h > 0:
+            max_height = min(cap_h, max(160, sh - 60))
+        else:
+            max_height = int(sh * 0.62)
+        height = max(120, min(max_height, 58 + text_h + 34))
         x = left + max(0, (sw - width) // 2)
         self.card.geometry("%dx%d+%d+%d" % (width, height, x, top + 28))
         self.card.update_idletasks()
@@ -972,16 +2250,42 @@ class ScreenQAApp:
         except Exception:
             log_exc("copy")
 
-    # ---- 生命周期 ----
-    def _show_fatal(self, message: str):
+    # ---- 窗口显示/隐藏/退出 ----
+    def show_settings(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.update_idletasks()
+            self.root.after(300, self._drop_topmost)
+            self.root.focus_force()
+            self._refresh_kb()
+            self._set_status("已就绪：按 %s 截图识题" % hotkey_label(self.cfg.get("hotkey", "")), "info")
+        except Exception:
+            log_exc("show_settings")
+
+    def _drop_topmost(self):
+        try:
+            self.root.attributes("-topmost", False)
+        except Exception:
+            pass
+
+    def on_close(self):
+        """点 × 只隐藏到后台，热键继续有效。"""
         try:
             self.hide_all()
-            messagebox.showerror("ScreenQA", message, parent=self.root)
-        finally:
-            self.quit()
+        except Exception:
+            pass
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        log("settings hidden (still running in background)")
 
+    # ---- 生命周期 ----
     def quit(self):
         self._alive = False
+        self._stop_event.set()
         try:
             if self._listener is not None:
                 self._listener.stop()
@@ -991,19 +2295,28 @@ class ScreenQAApp:
             self.root.destroy()
         except Exception:
             pass
+        log("quit")
 
     def run(self):
         self._alive = True
         self._listener.start()
+        threading.Thread(
+            target=_show_event_loop,
+            args=(self._stop_event, lambda: self.queue.put(("show_settings",))),
+            name="screenqa-show-event",
+            daemon=True,
+        ).start()
         log(
-            "started: hotkey=%s model=%s monitor=%s web_search=%s"
+            "started: version=%s data_dir=%s hotkey=%s model=%s monitor=%s web_search=%s kb_enabled=%s"
             % (
-                hotkey_label(self.cfg["hotkey"]),
-                self.cfg["model"],
-                self.cfg.get("monitor"),
-                self.cfg.get("web_search"),
+                APP_VERSION, DATA_DIR, hotkey_label(self.cfg["hotkey"]), self.cfg["model"],
+                self.cfg.get("monitor"), self.cfg.get("web_search"), self.cfg.get("kb_enabled"),
             )
         )
+        if self._show_on_start:
+            self.root.after(60, self.show_settings)
+        else:
+            self._set_status("已在后台启动：按 %s 截图识题；再次打开程序可显示设置" % hotkey_label(self.cfg["hotkey"]), "info")
         self.root.mainloop()
 
 
@@ -1032,34 +2345,42 @@ def run_test_image(cfg: dict, path: str) -> int:
         return 2
     b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
     print("image: %dx%d -> %dx%d jpeg=%d bytes" % (img.width, img.height, size[0], size[1], nbytes))
+    kb = open_kb() if cfg.get("kb_enabled", True) else None
     t = time.time()
     try:
-        answer, usage = ask_deepseek(cfg, b64, size)
+        answer, meta = answer_for_capture(
+            cfg, b64, size, kb, on_stage=lambda s: print("stage:", s, flush=True)
+        )
     except Exception as exc:
         print("ERROR:", friendly_error(exc))
         return 1
     print("=== answer (%.0f ms) ===" % ((time.time() - t) * 1000))
     print(answer)
-    print("=== usage ===")
-    print(json.dumps(usage, ensure_ascii=False))
+    print("=== meta ===")
+    print(json.dumps({k: v for k, v in meta.items() if k != "usage"}, ensure_ascii=False))
+    if meta.get("usage"):
+        print("=== usage ===")
+        print(json.dumps(meta["usage"], ensure_ascii=False))
     return 0
 
 
 def main(argv=None) -> int:
-    global CONFIG_PATH, LOG_PATH
     enable_dpi_awareness()
-    parser = argparse.ArgumentParser(description="ScreenQA for Windows — 全局热键识题助手")
-    parser.add_argument("--test-image", help="对指定图片跑一次识别并打印结果（不启动界面/热键）")
+    parser = argparse.ArgumentParser(
+        description="ScreenQA for Windows — 便携桌面版快捷识题助手（v%s）" % APP_VERSION
+    )
+    parser.add_argument("--test-image", help="对指定图片跑一次识别（含知识库流程）并打印结果，不启动界面/热键")
     parser.add_argument("--hotkey", help='临时覆盖配置里的热键，例如 "ctrl+alt+q"')
-    parser.add_argument("--config", help="指定配置文件路径（默认 %%USERPROFILE%%\\.screenqa\\config.json）")
+    parser.add_argument("--data-dir", help="便携数据目录（默认：程序旁的 data 目录）")
+    parser.add_argument("--config", help="旧参数：指定 config.json 路径（等价于把 --data-dir 设为它所在目录）")
+    parser.add_argument("--minimized", action="store_true", help="后台启动（不弹出设置窗口，用于开机自启）")
+    parser.add_argument("--version", action="version", version="ScreenQA Windows %s" % APP_VERSION)
     args = parser.parse_args(argv)
 
-    if args.config:
-        CONFIG_PATH = Path(args.config)
-        LOG_PATH = CONFIG_PATH.parent / "screenqa-win.log"
-        global CONFIG_DIR
-        CONFIG_DIR = CONFIG_PATH.parent
-
+    data_dir = args.data_dir
+    if args.config and not data_dir:
+        data_dir = str(Path(args.config).expanduser().resolve().parent)
+    init_paths(data_dir)
     cfg = load_config()
     if args.hotkey:
         cfg["hotkey"] = args.hotkey
@@ -1067,43 +2388,44 @@ def main(argv=None) -> int:
     if args.test_image:
         return run_test_image(cfg, args.test_image)
 
-    # 校验热键格式，提前给出明确错误
+    hotkey_bad = None
     try:
         parse_hotkey(cfg["hotkey"])
     except ValueError as exc:
-        log("bad hotkey: %s" % exc)
-        try:
-            r = tk.Tk()
-            r.withdraw()
-            messagebox.showerror(
-                "ScreenQA",
-                "配置里的热键 %r 不合法：%s\n请编辑 %s 后重试。" % (cfg["hotkey"], exc, CONFIG_PATH),
-            )
-            r.destroy()
-        except Exception:
-            print("热键配置不合法：%s" % exc)
-        return 2
+        hotkey_bad = str(exc)
+        cfg["hotkey"] = DEFAULT_CONFIG["hotkey"]
+        log("bad hotkey in config: %s; fallback to %s" % (exc, cfg["hotkey"]))
 
     if not acquire_single_instance():
-        log("another instance is running; exiting")
+        log("another instance is running; asking it to show settings")
+        signal_show()
         return 0
 
-    log("config=%s api_key=%s" % (CONFIG_PATH, "set" if cfg["api_key"] else "missing"))
+    # 开机自启状态以实际快捷方式为准
+    cfg["autostart"] = is_autostart_enabled()
+    log("config=%s data_dir=%s api_key=%s" % (CONFIG_PATH, DATA_DIR, "set" if cfg["api_key"] else "missing"))
     try:
-        app = ScreenQAApp(cfg)
+        app = ScreenQAApp(cfg, show_window=(not args.minimized))
     except Exception as exc:
         log_exc("startup")
         try:
             r = tk.Tk()
             r.withdraw()
             messagebox.showerror(
-                "ScreenQA",
-                "启动失败：%s\n\n详情见日志：%s" % (exc, LOG_PATH),
+                "ScreenQA", "启动失败：%s\n\n详情见日志：%s" % (exc, LOG_PATH)
             )
             r.destroy()
         except Exception:
             pass
         return 1
+    if hotkey_bad:
+        try:
+            app.root.after(250, lambda: app._set_status(
+                "配置里的热键 %r 不合法：%s；已临时回退 %s，请在下方重新设置。"
+                % (cfg["hotkey"], hotkey_bad, hotkey_label(cfg["hotkey"])), "error"))
+            app._show_on_start = True
+        except Exception:
+            pass
     try:
         app.run()
     except KeyboardInterrupt:

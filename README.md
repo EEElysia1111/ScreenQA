@@ -64,17 +64,18 @@ Android 没有给普通应用开放背部双击传感器。要让“双击背面
 
 如果不使用 TapTap，也可以在控制中心添加 **“ScreenQA 识题”** 快捷开关，或直接点应用图标。
 
-## Windows 桌面版（可选）
+## Windows 便携桌面版（可选）
 
-Android 版 APK 不能直接在 Windows 上运行（依赖 Android 无障碍服务与静默截屏）。`windows/` 目录下提供了一个独立的 Windows 桌面版（Python + tkinter 单文件脚本）：
+Android 版 APK 不能直接在 Windows 上运行（依赖 Android 无障碍服务与静默截屏）。`windows/` 目录下提供了一个独立的 Windows 便携 GUI 桌面版：
 
-- 全局热键（默认 `Ctrl+Alt+Q`，可在 `%USERPROFILE%\.screenqa\config.json` 修改）→ 截取光标所在显示器 → 把截图交给 `deepseek-flash` 视觉模型读题 → 屏幕顶部显示答案胶囊，点开看完整解析。
-- 支持多显示器、高 DPI；无本地知识库；默认允许联网搜索。
-- 依赖 Python 3.10+（自带 tkinter）与 Pillow；`windows/install-autostart.ps1` 可设置开机自启。
+- **单文件 `ScreenQA.exe` + 旁边 `data\` 文件夹**（配置、题库、日志都在里面），整个文件夹拷到 U 盘即可带走，换台 Windows 10/11 电脑双击即用；不需要安装 Python。
+- **设置窗口**（仿手机版深色风格）：API Key / 地址 / 视觉模型 / 测试连接 / 联网搜索、全局热键（手输或录制）、监控屏幕、卡片宽度与最大高度、答案字号、本地知识库管理（导入 / 删除 / 刷新 / 打开文件夹）、开机自启动、退出程序。
+- 全局热键（默认 `Ctrl+Alt+Q`）→ 截取光标所在显示器 → 把截图交给 `deepseek-flash` 视觉模型读题（带本地题库/资料参考）→ 屏幕顶部答案胶囊，点开看解析（复制 / 设置 / 收起 / ×，卡片头部可拖动）。
+- **本地知识库与 Android 版同规则**：`题目|答案` 题库命中直接返回；资料按 40% 覆盖度门槛检索参考片段；无资料时可联网搜索（`deepseek_web_search`）。
+- 支持多显示器、高 DPI；开机自启动（登录后 `--minimized` 后台运行）。
+- 从源码运行/重新打包见 [windows/README.md](windows/README.md)（Python 3.10+ / Pillow / PyInstaller；`windows\build-exe.ps1` 一键打包；`windows\tests` 69 个知识库单测）。
 
-详见 [windows/README.md](windows/README.md)。
-
-> 本机（开发机）实测 `Ctrl+Alt+Q` 被其他程序占用（热键注册 err=1409），`config.json` 里改用了 `Ctrl+Alt+J`。
+> 本机（开发机）实测 `Ctrl+Alt+Q` 被其他程序占用（热键注册 err=1409），`data\config.json` 里改用了 `Ctrl+Alt+J`；在你自己的电脑上可在设置里改回任意不冲突的组合。
 
 ## 本地知识库
 
@@ -136,7 +137,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 ## 已知限制
 
-- Android 版只支持 Android；iOS 不可用。Windows 请用上面的 Windows 桌面版（需 Python 环境）。
+- Android 版只支持 Android；iOS 不可用。Windows 请用上面的 Windows 便携桌面版（`ScreenQA.exe`，或从源码运行）。
 - 复杂公式、图形题、纯图片题会走视觉模型兜底（默认 `deepseek-flash`），但视觉模型不保证能读全小字或复杂公式；`deepseek-v4-pro` 不支持图片输入。
 - 禁止截屏的页面（`FLAG_SECURE`）无法用 OCR 识别：系统返回的是黑屏，不是错误。若该应用只是防截图、题目文字仍可被无障碍读取，读屏路径仍能识别（已实测）；若它同时屏蔽无障碍文本，或题目本身是图片，则无法识别。
 - 地方政策、时政等模型本身不知道的知识，正确率取决于模型与联网搜索命中情况；导入本地资料更稳定。
