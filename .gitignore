@@ -30,3 +30,7 @@ keystore.properties
 # Logs / captures
 *.log
 captures/
+
+# Python
+__pycache__/
+*.pyc
