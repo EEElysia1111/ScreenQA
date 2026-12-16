@@ -64,6 +64,18 @@ Android 没有给普通应用开放背部双击传感器。要让“双击背面
 
 如果不使用 TapTap，也可以在控制中心添加 **“ScreenQA 识题”** 快捷开关，或直接点应用图标。
 
+## Windows 桌面版（可选）
+
+Android 版 APK 不能直接在 Windows 上运行（依赖 Android 无障碍服务与静默截屏）。`windows/` 目录下提供了一个独立的 Windows 桌面版（Python + tkinter 单文件脚本）：
+
+- 全局热键（默认 `Ctrl+Alt+Q`，可在 `%USERPROFILE%\.screenqa\config.json` 修改）→ 截取光标所在显示器 → 把截图交给 `deepseek-flash` 视觉模型读题 → 屏幕顶部显示答案胶囊，点开看完整解析。
+- 支持多显示器、高 DPI；无本地知识库；默认允许联网搜索。
+- 依赖 Python 3.10+（自带 tkinter）与 Pillow；`windows/install-autostart.ps1` 可设置开机自启。
+
+详见 [windows/README.md](windows/README.md)。
+
+> 本机（开发机）实测 `Ctrl+Alt+Q` 被其他程序占用（热键注册 err=1409），`config.json` 里改用了 `Ctrl+Alt+J`。
+
 ## 本地知识库
 
 在 ScreenQA 设置页点 **“导入知识库 .txt”**，选择手机上的文本文件。
@@ -124,7 +136,7 @@ OverlayManager（顶部胶囊 / 展开卡片）
 
 ## 已知限制
 
-- 只支持 Android；iOS 不可用。
+- Android 版只支持 Android；iOS 不可用。Windows 请用上面的 Windows 桌面版（需 Python 环境）。
 - 复杂公式、图形题、纯图片题会走视觉模型兜底（默认 `deepseek-flash`），但视觉模型不保证能读全小字或复杂公式；`deepseek-v4-pro` 不支持图片输入。
 - 禁止截屏的页面（`FLAG_SECURE`）无法用 OCR 识别：系统返回的是黑屏，不是错误。若该应用只是防截图、题目文字仍可被无障碍读取，读屏路径仍能识别（已实测）；若它同时屏蔽无障碍文本，或题目本身是图片，则无法识别。
 - 地方政策、时政等模型本身不知道的知识，正确率取决于模型与联网搜索命中情况；导入本地资料更稳定。
