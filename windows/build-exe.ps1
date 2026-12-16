@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   用 PyInstaller 构建 ScreenQA Windows 便携版 exe（单文件、无控制台窗口）。
 
@@ -18,7 +18,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Python = 'D:\dev\python\python3.14.3\python.exe',
+    [string]$Python = '',
     [string]$Source = '',
     [string]$Name = 'ScreenQA',
     [string]$OutDir = '',
@@ -57,7 +57,13 @@ if ($Icon) {
     $iconFile = $appIcon
 }
 
-if (-not (Test-Path -LiteralPath $Python)) { throw "Python not found: $Python" }
+if (-not $Python) {
+    $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $Python = $cmd.Source }
+}
+if (-not $Python -or -not (Test-Path -LiteralPath $Python)) {
+    throw "Python not found. Install Python 3.10+ (with Pillow + pyinstaller) or pass -Python <path-to-python.exe>."
+}
 if (-not (Test-Path -LiteralPath $Source)) { throw "Source not found: $Source" }
 
 New-Item -ItemType Directory -Force -Path $distDir, $buildDir, $specDir | Out-Null

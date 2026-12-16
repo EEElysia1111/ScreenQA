@@ -68,6 +68,7 @@ Android 没有给普通应用开放背部双击传感器。要让“双击背面
 
 Android 版 APK 不能直接在 Windows 上运行（依赖 Android 无障碍服务与静默截屏）。`windows/` 目录下提供了一个独立的 Windows 便携 GUI 桌面版：
 
+- **发布下载**：[ScreenQA Windows 便携版 v1.0.0](https://github.com/EEElysia1111/ScreenQA/releases/tag/windows-v1.0.0)（`ScreenQA-Windows-v1.0.0.zip`：`ScreenQA.exe` + `README.txt`；API Key 与题库由使用者在自己的电脑上配置，**不在发布包/仓库内**）。
 - **单文件 `ScreenQA.exe` + 旁边 `data\` 文件夹**（配置、题库、日志都在里面），整个文件夹拷到 U 盘即可带走，换台 Windows 10/11 电脑双击即用；不需要安装 Python。
 - **设置窗口**（仿手机版深色风格）：API Key / 地址 / 视觉模型 / 测试连接 / 联网搜索、全局热键（手输或录制）、监控屏幕、卡片宽度与最大高度、答案字号、本地知识库管理（导入 / 删除 / 刷新 / 打开文件夹）、开机自启动、退出程序。
 - 全局热键（默认 `Ctrl+Alt+Q`）→ 截取光标所在显示器 → 把截图交给 `deepseek-flash` 视觉模型读题（带本地题库/资料参考）→ 屏幕顶部答案胶囊，点开看解析（复制 / 设置 / 收起 / ×，卡片头部可拖动）。
