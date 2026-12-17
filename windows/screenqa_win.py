@@ -53,6 +53,10 @@ except Exception as exc:  # pragma: no cover
 
 try:
     from PIL import Image, ImageGrab
+    try:
+        from PIL import ImageTk
+    except Exception:  # 没有 Tk 支持时降级为纯色遮罩
+        ImageTk = None
 except Exception as exc:  # pragma: no cover
     print("缺少 Pillow：请先运行  python -m pip install pillow  （%s）" % exc)
     raise
@@ -68,7 +72,7 @@ except Exception:  # pragma: no cover - 知识库模块缺失时降级
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ScreenQA"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 LEGACY_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".screenqa"
 DATA_DIR: Path = Path.cwd() / "data"
@@ -82,6 +86,8 @@ DEFAULT_CONFIG = {
     "model": "deepseek-flash",
     "hotkey": "ctrl+alt+q",
     "monitor": "cursor",        # cursor = 光标所在显示器；primary = 主显示器；all = 全部显示器
+    "capture_mode": "monitor",  # monitor = 按 monitor 设置抓整屏；region = 只抓 capture_region 框选区域
+    "capture_region": None,     # [x, y, w, h] 屏幕物理像素（左上角 + 宽高），由设置里「录制选区」生成
     "web_search": True,
     "max_width": 1600,
     "card_width": 820,          # 答案卡片宽度（px）
@@ -90,6 +96,19 @@ DEFAULT_CONFIG = {
     "kb_enabled": True,
     "autostart": False,
 }
+
+
+def normalize_region(value):
+    """把 [x, y, w, h] 规整为 4 个 int；无效时返回 None。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        x, y, w, h = (int(round(float(v))) for v in value)
+    except Exception:
+        return None
+    if w < 24 or h < 24 or w > 20000 or h > 20000 or abs(x) > 100000 or abs(y) > 100000:
+        return None
+    return [x, y, w, h]
 
 SYSTEM_PROMPT = (
     "你是一个严谨的做题助手。用户会给你一张从电脑屏幕上截下来的图片，里面可能是题目"
@@ -193,6 +212,11 @@ def normalize_config(cfg: dict) -> dict:
     out["hotkey"] = str(out.get("hotkey") or DEFAULT_CONFIG["hotkey"]).strip().lower()
     if out.get("monitor") not in ("cursor", "primary", "all"):
         out["monitor"] = "cursor"
+    if out.get("capture_mode") not in ("monitor", "region"):
+        out["capture_mode"] = "monitor"
+    out["capture_region"] = normalize_region(out.get("capture_region"))
+    if out["capture_mode"] == "region" and out["capture_region"] is None:
+        out["capture_mode"] = "monitor"
     out["web_search"] = bool(out.get("web_search", True))
     out["kb_enabled"] = bool(out.get("kb_enabled", True))
     out["autostart"] = bool(out.get("autostart", False))
@@ -747,6 +771,55 @@ def cursor_pos():
     return pt.x, pt.y
 
 
+def virtual_screen_rect():
+    """整个虚拟桌面（所有显示器并集）的矩形 (left, top, right, bottom)，物理像素。"""
+    left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    if w <= 0 or h <= 0:
+        w = user32.GetSystemMetrics(SM_CXSCREEN)
+        h = user32.GetSystemMetrics(SM_CYSCREEN)
+        left, top = 0, 0
+    return left, top, left + w, top + h
+
+
+def clamp_region(region):
+    """把 [x, y, w, h] 裁到虚拟屏幕内；无效或太小返回 None。"""
+    reg = normalize_region(region)
+    if reg is None:
+        return None
+    vx1, vy1, vx2, vy2 = virtual_screen_rect()
+    x, y, w, h = reg
+    x1 = max(vx1, min(vx2 - 24, x))
+    y1 = max(vy1, min(vy2 - 24, y))
+    x2 = max(x1 + 24, min(vx2, x + w))
+    y2 = max(y1 + 24, min(vy2, y + h))
+    if x2 - x1 < 24 or y2 - y1 < 24:
+        return None
+    return [x1, y1, x2 - x1, y2 - y1]
+
+
+def monitor_for_rect(rect):
+    """返回包含矩形中心点的显示器矩形；找不到时取最近的显示器，再不行返回 rect 本身。"""
+    try:
+        left, top, right, bottom = rect
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        monitors = list_monitors()
+        for m in monitors:
+            if m[0] <= cx < m[2] and m[1] <= cy < m[3]:
+                return m
+        if monitors:
+            def _dist(m):
+                dx = 0 if m[0] <= cx < m[2] else min(abs(cx - m[0]), abs(cx - m[2]))
+                dy = 0 if m[1] <= cy < m[3] else min(abs(cy - m[1]), abs(cy - m[3]))
+                return dx * dx + dy * dy
+            return min(monitors, key=_dist)
+    except Exception:
+        pass
+    return rect
+
+
 def pick_monitor_rect(mode: str):
     monitors = list_monitors()
     if not monitors:
@@ -754,17 +827,7 @@ def pick_monitor_rect(mode: str):
         h = user32.GetSystemMetrics(SM_CYSCREEN)
         return (0, 0, w, h)
     if mode == "all":
-        left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-        top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-        w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
-        h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
-        if w > 0 and h > 0:
-            return (left, top, left + w, top + h)
-        l = min(m[0] for m in monitors)
-        t = min(m[1] for m in monitors)
-        r = max(m[2] for m in monitors)
-        b = max(m[3] for m in monitors)
-        return (l, t, r, b)
+        return virtual_screen_rect()
     if mode == "primary":
         w = user32.GetSystemMetrics(SM_CXSCREEN)
         h = user32.GetSystemMetrics(SM_CYSCREEN)
@@ -796,10 +859,21 @@ def encode_image_for_api(img: "Image.Image", max_width: int):
 
 
 def capture_screen(cfg: dict):
-    rect = pick_monitor_rect(str(cfg.get("monitor") or "cursor"))
+    rect, _is_region = capture_target_rect(cfg)
     img = ImageGrab.grab(bbox=rect, all_screens=True)
     b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
     return b64, size, nbytes, rect
+
+
+def capture_target_rect(cfg: dict):
+    """返回 (rect, is_region)。自定义选区模式且选区有效时只抓选区，否则按 monitor 设置抓整屏。"""
+    if str(cfg.get("capture_mode") or "monitor") == "region":
+        reg = clamp_region(cfg.get("capture_region"))
+        if reg is not None:
+            x, y, w, h = reg
+            return (x, y, x + w, y + h), True
+        log("capture region invalid or off-screen; falling back to monitor capture")
+    return pick_monitor_rect(str(cfg.get("monitor") or "cursor")), False
 
 
 def _post_json(url: str, api_key: str, payload: dict, timeout: float = 90.0):
@@ -1178,6 +1252,9 @@ FONT_FAMILY = "Microsoft YaHei UI"
 MONITOR_LABELS = ["光标所在屏幕", "主屏", "全部屏幕"]
 MONITOR_TO_MODE = {"光标所在屏幕": "cursor", "主屏": "primary", "全部屏幕": "all"}
 MODE_TO_MONITOR = {v: k for k, v in MONITOR_TO_MODE.items()}
+CAPTURE_SCOPE_LABELS = ["整屏（按上方监控屏幕）", "自定义框选区域"]
+CAPTURE_SCOPE_TO_MODE = {"整屏（按上方监控屏幕）": "monitor", "自定义框选区域": "region"}
+MODE_TO_CAPTURE_SCOPE = {v: k for k, v in CAPTURE_SCOPE_TO_MODE.items()}
 SETTINGS_W, SETTINGS_H = 800, 900
 
 
@@ -1204,6 +1281,17 @@ class ScreenQAApp:
         self.kb = None
         self._kb_files = []
         self._recording = None
+        self._region = normalize_region(self.cfg.get("capture_region"))
+        self._picking = False
+        self._picker = None
+        self._picker_canvas = None
+        self._shot_img = None
+        self._pick_start = None
+        self._pick_rect_id = None
+        self._pick_label_id = None
+        self._pick_hint_text = ""
+        self._pick_hint_text_id = None
+        self._pick_cancel_fn = None
         self._apply_icon()
         self._build_overlay()
         self._build_settings()
@@ -1576,6 +1664,38 @@ class ScreenQAApp:
         self._row(body, "监控屏幕", lambda row: self._option_menu(row, self.var_monitor, MONITOR_LABELS), ipady=2)
         self._hint(body, "默认抓「光标所在屏幕」；有多个显示器时，想抓哪块就把鼠标移到哪块再按热键。")
 
+        # ---- 自定义截屏选区 ----
+        scope_default = (
+            MODE_TO_CAPTURE_SCOPE["region"]
+            if (self.cfg.get("capture_mode") == "region" and self._region)
+            else MODE_TO_CAPTURE_SCOPE["monitor"]
+        )
+        self.var_capture_scope = tk.StringVar(value=scope_default)
+        self._row(
+            body, "截屏范围",
+            lambda row: self._option_menu(row, self.var_capture_scope, CAPTURE_SCOPE_LABELS),
+            ipady=2,
+        )
+        r_row = tk.Frame(body, bg=CARD_BG)
+        r_row.pack(fill="x", pady=5)
+        tk.Label(
+            r_row, text="自定义选区", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 10), width=12, anchor="w",
+        ).pack(side="left", anchor="n", pady=5)
+        self.region_label = tk.Label(
+            r_row, text="", bg=CARD_BG, fg=FG, font=(FONT_FAMILY, 10), anchor="w",
+        )
+        self.region_label.pack(side="left", padx=(0, 12))
+        self._button(r_row, "录制选区…", self.record_region).pack(side="left")
+        self.clear_region_btn = self._button(r_row, "清除选区", self.clear_region)
+        self.clear_region_btn.pack(side="left", padx=(8, 0))
+        self._update_region_ui()
+        self._hint(
+            body,
+            "整屏 = 按上方「监控屏幕」抓整屏；自定义选区 = 只识别你框出来的那一块，屏幕里有多道题或干扰文字时更好用。\n"
+            "点「录制选区…」后屏幕会变暗：按住鼠标左键拖出题目所在的区域，松开即保存并生效；按 Esc 或点右键取消。\n"
+            "框选时请让题目区域完整露出（别被设置窗口或其他窗口挡住）；选区保存在 config.json 里，重启后保留。",
+        )
+
         w_row = tk.Frame(body, bg=CARD_BG)
         w_row.pack(fill="x", pady=5)
         tk.Label(
@@ -1879,6 +1999,264 @@ class ScreenQAApp:
         except Exception:
             pass
 
+    # ---- 自定义截屏选区（录制） ----
+    def _update_region_ui(self):
+        try:
+            reg = self._region
+            if reg:
+                self.region_label.configure(text="x=%d, y=%d，宽 %d × 高 %d" % tuple(reg), fg=FG)
+            else:
+                self.region_label.configure(text="未设置（点右侧录制）", fg=FG_DIM)
+            self.clear_region_btn.configure(state="normal" if reg else "disabled")
+        except Exception:
+            pass
+
+    def _restore_settings_window(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def record_region(self):
+        """隐藏设置窗口并进入全屏框选模式：拖出题目区域，松开保存。"""
+        if self._picking:
+            return
+        self._picking = True
+        log("region pick started")
+        try:
+            self.hide_all()
+            self.root.withdraw()
+            self.root.update()
+        except Exception:
+            pass
+        try:
+            self.root.after(150, self._open_region_picker)
+        except Exception:
+            self._picking = False
+
+    def _open_region_picker(self):
+        if not self._picking:
+            return
+        try:
+            vx1, vy1, vx2, vy2 = virtual_screen_rect()
+            vw, vh = max(1, vx2 - vx1), max(1, vy2 - vy1)
+            self._shot_img = None
+            if ImageTk is not None:
+                try:
+                    shot = ImageGrab.grab(bbox=(vx1, vy1, vx2, vy2), all_screens=True).convert("RGB")
+                    try:
+                        from PIL import ImageEnhance
+                        shot = ImageEnhance.Brightness(shot).enhance(0.42)
+                    except Exception:
+                        pass
+                    self._shot_img = ImageTk.PhotoImage(shot)
+                except Exception:
+                    log_exc("region picker screenshot")
+                    self._shot_img = None
+            picker = tk.Toplevel(self.root)
+            self._picker = picker
+            picker.overrideredirect(True)
+            picker.configure(bg="#0B0B0F")
+            picker.attributes("-topmost", True)
+            # 覆盖整个虚拟桌面（多显示器时 left/top 可能为负；Tk 的 "+-1920+0" 写法可用）
+            picker.geometry("%dx%d+%d+%d" % (vw, vh, vx1, vy1))
+            canvas = tk.Canvas(picker, bg="#0B0B0F", highlightthickness=0, bd=0, cursor="crosshair")
+            canvas.pack(fill="both", expand=True)
+            self._picker_canvas = canvas
+            self._pick_start = None
+            self._pick_rect_id = None
+            self._pick_label_id = None
+            self._pick_hint_text_id = None
+            if self._shot_img is not None:
+                canvas.create_image(0, 0, anchor="nw", image=self._shot_img)
+            # 顶部提示条
+            hint = "拖动鼠标框选要识别的题目区域 · 松开完成 · Esc / 右键取消"
+            try:
+                f = tkfont.Font(family=FONT_FAMILY, size=12, weight="bold")
+                tw = f.measure(hint)
+            except Exception:
+                tw = 460
+            hx1 = max(12, (vw - tw) // 2 - 22)
+            hx2 = min(vw - 12, hx1 + tw + 44)
+            canvas.create_rectangle(hx1, 14, hx2, 58, fill="#141418", outline=ACCENT_BTN, width=1)
+            self._pick_hint_text = hint
+            self._pick_hint_text_id = canvas.create_text(
+                (hx1 + hx2) // 2, 36, text=hint, fill=FG, font=(FONT_FAMILY, 12, "bold"),
+            )
+            # 已有选区：用虚线标出来，方便对照重画
+            if self._region:
+                ex, ey, ew, eh = self._region
+                canvas.create_rectangle(
+                    ex - vx1, ey - vy1, ex - vx1 + ew, ey - vy1 + eh,
+                    outline=FG, width=2, dash=(6, 4),
+                )
+            canvas.create_rectangle(8, 8, vw - 8, vh - 8, outline="#3A3A45", width=1)
+
+            def on_press(event):
+                try:
+                    self._pick_start = (
+                        max(0, min(vw - 1, int(event.x))),
+                        max(0, min(vh - 1, int(event.y))),
+                    )
+                    if self._pick_rect_id is not None:
+                        canvas.delete(self._pick_rect_id)
+                    if self._pick_label_id is not None:
+                        canvas.delete(self._pick_label_id)
+                    x, y = self._pick_start
+                    self._pick_rect_id = canvas.create_rectangle(
+                        x, y, x + 1, y + 1, outline="#FFFFFF", width=3,
+                    )
+                    self._pick_label_id = canvas.create_text(
+                        x + 8, y + 8, anchor="nw", text="", fill="#FFFFFF",
+                        font=(FONT_FAMILY, 10, "bold"),
+                    )
+                except Exception:
+                    log_exc("region pick press")
+
+            def on_motion(event):
+                if self._pick_start is None:
+                    return
+                try:
+                    x0, y0 = self._pick_start
+                    x1 = max(0, min(vw, int(event.x)))
+                    y1 = max(0, min(vh, int(event.y)))
+                    left, top = min(x0, x1), min(y0, y1)
+                    right, bottom = max(x0, x1), max(y0, y1)
+                    canvas.coords(self._pick_rect_id, left, top, right, bottom)
+                    w, h = right - left, bottom - top
+                    lx = min(vw - 110, left + 8)
+                    ly = top + 8 if top + 8 + 20 < vh else max(0, top - 24)
+                    canvas.coords(self._pick_label_id, lx, ly)
+                    canvas.itemconfigure(self._pick_label_id, text="%d × %d" % (w, h))
+                except Exception:
+                    log_exc("region pick motion")
+
+            def on_release(event):
+                if self._pick_start is None:
+                    return
+                try:
+                    x0, y0 = self._pick_start
+                    x1 = max(0, min(vw, int(event.x)))
+                    y1 = max(0, min(vh, int(event.y)))
+                    w, h = abs(x1 - x0), abs(y1 - y0)
+                    if w < 24 or h < 24:
+                        self._pick_start = None
+                        try:
+                            canvas.itemconfigure(
+                                self._pick_hint_text_id, text="区域太小（至少 24×24），请重新拖动框选"
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            picker.after(1600, self._reset_pick_hint)
+                        except Exception:
+                            pass
+                        return
+                    rx = min(x0, x1)
+                    ry = min(y0, y1)
+                    region = [vx1 + rx, vy1 + ry, w, h]
+                    self._close_picker()
+                    self._on_region_picked(region)
+                except Exception:
+                    log_exc("region pick release")
+
+            def cancel(_event=None):
+                log("region pick cancelled")
+                self._close_picker()
+                self._picking = False
+                self._restore_settings_window()
+                try:
+                    self._set_status("已取消框选（未改动现有选区）", "info")
+                except Exception:
+                    pass
+
+            self._pick_cancel_fn = cancel
+            canvas.bind("<ButtonPress-1>", on_press)
+            canvas.bind("<B1-Motion>", on_motion)
+            canvas.bind("<ButtonRelease-1>", on_release)
+            canvas.bind("<ButtonPress-3>", cancel)
+            picker.bind("<ButtonPress-3>", cancel)
+            picker.bind("<Escape>", cancel)
+            canvas.bind("<Escape>", cancel)
+            picker.focus_force()
+            try:
+                picker.after(80, picker.focus_force)
+            except Exception:
+                pass
+        except Exception:
+            log_exc("region picker")
+            self._close_picker()
+            self._picking = False
+            self._restore_settings_window()
+
+    def _reset_pick_hint(self):
+        try:
+            c = self._picker_canvas
+            if c is not None and c.winfo_exists():
+                c.itemconfigure(self._pick_hint_text_id, text=self._pick_hint_text or "")
+        except Exception:
+            pass
+
+    def _close_picker(self):
+        p = self._picker
+        self._picker = None
+        self._picker_canvas = None
+        self._pick_start = None
+        self._pick_rect_id = None
+        self._pick_label_id = None
+        self._pick_hint_text_id = None
+        try:
+            if p is not None:
+                p.destroy()
+        except Exception:
+            pass
+        self._shot_img = None
+
+    def _on_region_picked(self, region):
+        self._picking = False
+        reg = clamp_region(region)
+        self._restore_settings_window()
+        if reg is None:
+            self._set_status("框选区域太小或无效，请重新录制", "error")
+            return
+        self._region = reg
+        self.var_capture_scope.set(CAPTURE_SCOPE_LABELS[1])
+        self._update_region_ui()
+        self._apply_region_config("选区已保存并生效：x=%d, y=%d，宽 %d × 高 %d" % tuple(reg))
+
+    def _apply_region_config(self, status_text):
+        try:
+            mode = CAPTURE_SCOPE_TO_MODE.get(self.var_capture_scope.get(), "monitor")
+            cfg = normalize_config(dict(self.cfg, capture_mode=mode, capture_region=self._region))
+            save_config(cfg)
+            self.cfg = cfg
+            if cfg["capture_mode"] == "region":
+                self._set_status(status_text + "（按热键只识别这块选区）", "ok")
+            else:
+                self._set_status(status_text, "ok")
+            log("capture region saved: mode=%s region=%s" % (cfg["capture_mode"], cfg["capture_region"]))
+        except Exception as exc:
+            log_exc("save capture region")
+            self._set_status("保存选区失败：%s" % exc, "error")
+
+    def clear_region(self):
+        if self._picking or not self._region:
+            return
+        self._region = None
+        self.var_capture_scope.set(CAPTURE_SCOPE_LABELS[0])
+        self._update_region_ui()
+        try:
+            cfg = normalize_config(dict(self.cfg, capture_mode="monitor", capture_region=None))
+            save_config(cfg)
+            self.cfg = cfg
+            log("capture region cleared: mode=monitor")
+            self._set_status("已清除自定义选区：恢复按上方「监控屏幕」整屏识别", "ok")
+        except Exception as exc:
+            log_exc("clear capture region")
+            self._set_status("清除选区失败：%s" % exc, "error")
+
     # ---- 表单 / 保存 / 测试 ----
     def _collect_form(self) -> dict:
         try:
@@ -1893,6 +2271,9 @@ class ScreenQAApp:
             raise ValueError("最大高度应为 0（自动）或 200–2000 之间")
         if not (8 <= font_size <= 20):
             raise ValueError("字号应在 8–20 之间")
+        scope_mode = CAPTURE_SCOPE_TO_MODE.get(self.var_capture_scope.get(), "monitor")
+        if scope_mode == "region" and not self._region:
+            raise ValueError("还没有录制选区：请点「录制选区…」框选要识别的区域，或把截屏范围改回「整屏」")
         cfg = dict(self.cfg)
         cfg.update(
             {
@@ -1902,6 +2283,8 @@ class ScreenQAApp:
                 "web_search": bool(self.var_web_search.get()),
                 "hotkey": self.var_hotkey.get().strip().lower(),
                 "monitor": MONITOR_TO_MODE.get(self.var_monitor.get(), "cursor"),
+                "capture_mode": scope_mode,
+                "capture_region": self._region,
                 "card_width": card_width,
                 "card_max_height": max_h,
                 "font_size": font_size,
@@ -1948,10 +2331,12 @@ class ScreenQAApp:
         self._set_status("已保存并应用 ✓", "ok")
         log(
             "settings saved: hotkey=%s model=%s monitor=%s web_search=%s card_width=%s "
-            "card_max_height=%s font_size=%s kb_enabled=%s autostart=%s api_key=%s"
+            "card_max_height=%s font_size=%s capture_mode=%s capture_region=%s "
+            "kb_enabled=%s autostart=%s api_key=%s"
             % (
                 cfg["hotkey"], cfg["model"], cfg["monitor"], cfg["web_search"],
                 cfg["card_width"], cfg["card_max_height"], cfg["font_size"],
+                cfg["capture_mode"], cfg["capture_region"],
                 cfg["kb_enabled"], cfg["autostart"], "set" if cfg["api_key"] else "missing",
             )
         )
@@ -2083,6 +2468,9 @@ class ScreenQAApp:
 
     # ---- 热键触发 ----
     def trigger(self):
+        if self._picking:
+            log("hotkey ignored: picking capture region")
+            return
         if self.state == "busy":
             log("hotkey ignored: busy")
             return
@@ -2106,16 +2494,20 @@ class ScreenQAApp:
             cfg = dict(self.cfg)
             t0 = time.time()
             b64, size, nbytes, rect = capture_screen(cfg)
-            log("captured %dx%d jpeg=%d bytes rect=%s (%.0fms)" % (
-                size[0], size[1], nbytes, rect, (time.time() - t0) * 1000))
-            self.queue.put(("thinking", gen, rect, "识别中…"))
+            is_region = str(cfg.get("capture_mode") or "monitor") == "region"
+            # 选区模式下，胶囊/卡片显示在选区所在显示器的顶部（不遮住选区本身）
+            overlay_rect = monitor_for_rect(rect) if is_region else rect
+            log("captured %dx%d jpeg=%d bytes rect=%s mode=%s display_rect=%s (%.0fms)" % (
+                size[0], size[1], nbytes, rect, "region" if is_region else "monitor",
+                overlay_rect, (time.time() - t0) * 1000))
+            self.queue.put(("thinking", gen, overlay_rect, "识别中…"))
             kb = None
             if cfg.get("kb_enabled", True):
                 kb = open_kb()
             t1 = time.time()
             answer, meta = answer_for_capture(
                 cfg, b64, size, kb,
-                on_stage=lambda text: self.queue.put(("thinking", gen, rect, text)),
+                on_stage=lambda text: self.queue.put(("thinking", gen, overlay_rect, text)),
             )
             log("answer chars=%d in %.0fms source=%s" % (len(answer), (time.time() - t1) * 1000, meta.get("source")))
             self.queue.put(("answer", gen, answer))
@@ -2252,6 +2644,8 @@ class ScreenQAApp:
 
     # ---- 窗口显示/隐藏/退出 ----
     def show_settings(self):
+        if self._picking:
+            return
         try:
             self.root.deiconify()
             self.root.lift()
@@ -2272,6 +2666,12 @@ class ScreenQAApp:
 
     def on_close(self):
         """点 × 只隐藏到后台，热键继续有效。"""
+        if self._picking:
+            try:
+                self._pick_cancel_fn()
+            except Exception:
+                pass
+            return
         try:
             self.hide_all()
         except Exception:
@@ -2284,6 +2684,12 @@ class ScreenQAApp:
 
     # ---- 生命周期 ----
     def quit(self):
+        if self._picking:
+            try:
+                self._close_picker()
+            except Exception:
+                pass
+            self._picking = False
         self._alive = False
         self._stop_event.set()
         try:
@@ -2307,10 +2713,12 @@ class ScreenQAApp:
             daemon=True,
         ).start()
         log(
-            "started: version=%s data_dir=%s hotkey=%s model=%s monitor=%s web_search=%s kb_enabled=%s"
+            "started: version=%s data_dir=%s hotkey=%s model=%s monitor=%s capture_mode=%s "
+            "capture_region=%s web_search=%s kb_enabled=%s"
             % (
                 APP_VERSION, DATA_DIR, hotkey_label(self.cfg["hotkey"]), self.cfg["model"],
-                self.cfg.get("monitor"), self.cfg.get("web_search"), self.cfg.get("kb_enabled"),
+                self.cfg.get("monitor"), self.cfg.get("capture_mode"), self.cfg.get("capture_region"),
+                self.cfg.get("web_search"), self.cfg.get("kb_enabled"),
             )
         )
         if self._show_on_start:
