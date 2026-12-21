@@ -55,7 +55,7 @@ try:
     from PIL import Image, ImageGrab
     try:
         from PIL import ImageTk
-    except Exception:  # 没有 Tk 支持时降级为纯色遮罩
+    except Exception:  # 没有 Tk 支持时停用框选
         ImageTk = None
 except Exception as exc:  # pragma: no cover
     print("缺少 Pillow：请先运行  python -m pip install pillow  （%s）" % exc)
@@ -72,7 +72,7 @@ except Exception:  # pragma: no cover - 知识库模块缺失时降级
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ScreenQA"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 LEGACY_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".screenqa"
 DATA_DIR: Path = Path.cwd() / "data"
@@ -150,6 +150,10 @@ class UserError(Exception):
     """可以直接展示给用户的错误。"""
 
 
+class CaptureError(UserError):
+    """本地截屏已停止，未向 API 发送图片。"""
+
+
 def _script_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -214,9 +218,8 @@ def normalize_config(cfg: dict) -> dict:
         out["monitor"] = "cursor"
     if out.get("capture_mode") not in ("monitor", "region"):
         out["capture_mode"] = "monitor"
+    # 选区损坏时保留 region，避免擅自扩大用户授权的截屏范围。
     out["capture_region"] = normalize_region(out.get("capture_region"))
-    if out["capture_mode"] == "region" and out["capture_region"] is None:
-        out["capture_mode"] = "monitor"
     out["web_search"] = bool(out.get("web_search", True))
     out["kb_enabled"] = bool(out.get("kb_enabled", True))
     out["autostart"] = bool(out.get("autostart", False))
@@ -570,8 +573,9 @@ class HotkeyListener(threading.Thread):
 
     def __init__(self, hotkey: str, on_hotkey, on_ready, on_error):
         super().__init__(name="screenqa-hotkey", daemon=True)
-        self.hotkey = hotkey
-        self._pending_spec = None
+        self.hotkey = ""  # 仅代表当前确实已注册的热键
+        self._pending_spec = hotkey
+        self._hotkey_id = HOTKEY_ID
         self._on_hotkey = on_hotkey
         self._on_ready = on_ready
         self._on_error = on_error
@@ -579,13 +583,11 @@ class HotkeyListener(threading.Thread):
         self._proc_ref = None
 
     def reload(self, new_spec: str) -> None:
+        """空字符串表示暂停。界面收到回执后才允许下一次切换。"""
         self._pending_spec = (new_spec or "").strip().lower()
-        if self.hwnd:
-            try:
-                user32.PostMessageW(self.hwnd, WM_APP_RELOAD, 0, 0)
-            except Exception:
-                log_exc("hotkey reload post")
-        # 若线程还没建好窗口，初始注册会读到 _pending_spec
+        if not self.hwnd or not user32.PostMessageW(self.hwnd, WM_APP_RELOAD, 0, 0):
+            self._pending_spec = None
+            self._on_error("热键服务不可用，请退出后重新启动 ScreenQA。")
 
     def run(self):  # noqa: D401
         try:
@@ -608,10 +610,7 @@ class HotkeyListener(threading.Thread):
             if not hwnd:
                 raise OSError("CreateWindowExW failed (err=%s)" % ctypes.get_last_error())
             self.hwnd = hwnd
-            if self._pending_spec:
-                self.hotkey = self._pending_spec
-                self._pending_spec = None
-            self._register_current()
+            self._reload_now()
             msg = wt.MSG()
             while True:
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
@@ -626,72 +625,60 @@ class HotkeyListener(threading.Thread):
             except Exception:
                 pass
 
-    def _register_current(self) -> bool:
-        try:
-            mods, vk = parse_hotkey(self.hotkey)
-        except ValueError as exc:
-            self._on_error("配置里的热键 %r 不合法：%s\n请在设置窗口里重新设置热键后保存。" % (self.hotkey, exc))
-            return False
-        if not user32.RegisterHotKey(self.hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
-            err = ctypes.get_last_error()
-            if err == 1409:  # ERROR_HOTKEY_ALREADY_REGISTERED
-                self._on_error(
-                    "热键 %s 已被其他程序占用。\n请在设置窗口里换一个组合（例如 ctrl+alt+j）后点「保存并应用」。"
-                    % hotkey_label(self.hotkey)
-                )
-            else:
-                self._on_error("热键 %s 注册失败（错误码 %s）。" % (hotkey_label(self.hotkey), err))
-            return False
-        self._on_ready(self.hotkey)
-        return True
-
     def _reload_now(self) -> None:
-        spec = (self._pending_spec or "").strip().lower()
+        spec = self._pending_spec
         self._pending_spec = None
-        if not spec or spec == self.hotkey:
-            self._on_ready(self.hotkey)
+        if spec is None:
+            return
+        if not spec:
+            if self.hotkey and not user32.UnregisterHotKey(self.hwnd, self._hotkey_id):
+                self._on_error("未能释放热键（错误码 %s），请退出 ScreenQA。" % ctypes.get_last_error())
+                return
+            self.hotkey = ""
+            self._on_ready("")
             return
         try:
             mods, vk = parse_hotkey(spec)
+            if self.hotkey and parse_hotkey(self.hotkey) == (mods, vk):
+                self.hotkey = spec
+                self._on_ready(spec)
+                return
         except ValueError as exc:
             self._on_error("热键不合法：%s（例：ctrl+alt+q）" % exc)
             return
-        old = self.hotkey
-        user32.UnregisterHotKey(self.hwnd, HOTKEY_ID)
-        if user32.RegisterHotKey(self.hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
-            self.hotkey = spec
-            self._on_ready(spec)
+        # 新组合注册成功后再释放旧组合，避免冲突导致原热键也丢失。
+        new_id = HOTKEY_ID + 1 if self.hotkey and self._hotkey_id == HOTKEY_ID else HOTKEY_ID
+        if not user32.RegisterHotKey(self.hwnd, new_id, mods | MOD_NOREPEAT, vk):
+            err = ctypes.get_last_error()
+            reason = "已被其他程序占用" if err == 1409 else "注册失败（错误码 %s）" % err
+            self._on_error("热键 %s %s，请换一个组合。" % (hotkey_label(spec), reason))
             return
-        err = ctypes.get_last_error()
-        # 恢复旧热键
-        try:
-            om, ov = parse_hotkey(old)
-            user32.RegisterHotKey(self.hwnd, HOTKEY_ID, om | MOD_NOREPEAT, ov)
-        except Exception:
-            pass
-        if err == 1409:
-            self._on_error(
-                "热键 %s 已被其他程序占用，保留原热键 %s。" % (hotkey_label(spec), hotkey_label(old))
-            )
-        else:
-            self._on_error(
-                "热键 %s 注册失败（错误码 %s），保留原热键 %s。" % (hotkey_label(spec), err, hotkey_label(old))
-            )
+        if self.hotkey and not user32.UnregisterHotKey(self.hwnd, self._hotkey_id):
+            user32.UnregisterHotKey(self.hwnd, new_id)
+            self._on_error("无法释放原热键，已取消切换。")
+            return
+        self._hotkey_id = new_id
+        self.hotkey = spec
+        self._on_ready(spec)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
-            try:
-                self._on_hotkey()
-            except Exception:
-                log_exc("on_hotkey")
+            if self.hotkey and wparam == self._hotkey_id:
+                try:
+                    self._on_hotkey()
+                except Exception:
+                    log_exc("on_hotkey")
             return 0
         if msg == WM_APP_RELOAD:
             try:
                 self._reload_now()
             except Exception:
                 log_exc("reload hotkey")
+                self._on_error("切换热键失败，请退出后重新启动 ScreenQA。")
             return 0
         if msg == WM_CLOSE:
+            if self.hotkey:
+                user32.UnregisterHotKey(hwnd, self._hotkey_id)
             user32.DestroyWindow(hwnd)
             user32.PostQuitMessage(0)
             return 0
@@ -784,20 +771,19 @@ def virtual_screen_rect():
     return left, top, left + w, top + h
 
 
-def clamp_region(region):
-    """把 [x, y, w, h] 裁到虚拟屏幕内；无效或太小返回 None。"""
+def valid_screen_region(region):
+    """选区必须在虚拟桌面内并与实际显示器相交，不平移或放大选区。"""
     reg = normalize_region(region)
     if reg is None:
         return None
     vx1, vy1, vx2, vy2 = virtual_screen_rect()
     x, y, w, h = reg
-    x1 = max(vx1, min(vx2 - 24, x))
-    y1 = max(vy1, min(vy2 - 24, y))
-    x2 = max(x1 + 24, min(vx2, x + w))
-    y2 = max(y1 + 24, min(vy2, y + h))
-    if x2 - x1 < 24 or y2 - y1 < 24:
+    if x < vx1 or y < vy1 or x + w > vx2 or y + h > vy2:
         return None
-    return [x1, y1, x2 - x1, y2 - y1]
+    if not any(x < right and x + w > left and y < bottom and y + h > top
+               for left, top, right, bottom in list_monitors()):
+        return None
+    return reg
 
 
 def monitor_for_rect(rect):
@@ -858,21 +844,38 @@ def encode_image_for_api(img: "Image.Image", max_width: int):
     return base64.b64encode(raw).decode("ascii"), img.size, len(raw)
 
 
+def grab_checked(rect):
+    """只用系统常规截图接口。失败或画面近乎纯色时停止，不尝试其他捕获方式。"""
+    try:
+        img = ImageGrab.grab(bbox=rect, all_screens=True)
+    except PermissionError as exc:
+        raise CaptureError("系统拒绝截屏。请返回允许截屏的普通桌面。") from exc
+    except OSError as exc:
+        raise CaptureError("无法截屏。请检查显示器和当前窗口是否允许截屏。") from exc
+    if img.size != (rect[2] - rect[0], rect[3] - rect[1]) or not all(img.size):
+        raise CaptureError("屏幕尺寸已变化，请检查显示器和选区。")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if all(high - low <= 2 for low, high in img.getextrema()):
+        raise CaptureError("截图为黑屏或近乎纯色，请检查选区和当前窗口的截屏限制。")
+    return img
+
+
 def capture_screen(cfg: dict):
     rect, _is_region = capture_target_rect(cfg)
-    img = ImageGrab.grab(bbox=rect, all_screens=True)
-    b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
+    with grab_checked(rect) as img:
+        b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
     return b64, size, nbytes, rect
 
 
 def capture_target_rect(cfg: dict):
-    """返回 (rect, is_region)。自定义选区模式且选区有效时只抓选区，否则按 monitor 设置抓整屏。"""
+    """返回 (rect, is_region)。自定义选区无效时停止，绝不回退到整屏。"""
     if str(cfg.get("capture_mode") or "monitor") == "region":
-        reg = clamp_region(cfg.get("capture_region"))
+        reg = valid_screen_region(cfg.get("capture_region"))
         if reg is not None:
             x, y, w, h = reg
             return (x, y, x + w, y + h), True
-        log("capture region invalid or off-screen; falling back to monitor capture")
+        raise CaptureError("自定义选区无效或超出屏幕，请在设置里重新录制选区。")
     return pick_monitor_rect(str(cfg.get("monitor") or "cursor")), False
 
 
@@ -908,7 +911,7 @@ class ApiError(Exception):
 
 
 def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
-              timeout: float = 90.0, thinking=None, vision: bool = False):
+              timeout: float = 90.0, thinking=None, vision: bool = False, cancelled=None):
     """调用 /chat/completions，返回 (content, finish_reason, usage)。
 
     * 带 tools 时若接口返回 400/422，自动去掉 tools 重试一次（兼容不支持联网搜索的模型）。
@@ -940,6 +943,11 @@ def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
         finish = choice.get("finish_reason")
         return content, finish, (data.get("usage") or {})
 
+    def post(payload):
+        if cancelled and cancelled():
+            raise UserError("已停止本次识别")
+        return _post_json(url, api_key, payload, timeout=timeout)
+
     def run(extra=None):
         payload = dict(body)
         if extra:
@@ -947,12 +955,12 @@ def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
         if tools:
             payload["tools"] = tools
         try:
-            _status, text = _post_json(url, api_key, payload, timeout=timeout)
+            _status, text = post(payload)
         except ApiError as exc:
             if "tools" in payload and exc.status in (400, 422):
                 log("tools unsupported (HTTP %s), retry without tools" % exc.status)
                 payload.pop("tools", None)
-                _status, text = _post_json(url, api_key, payload, timeout=timeout)
+                _status, text = post(payload)
             else:
                 raise
         try:
@@ -981,7 +989,7 @@ def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
 
 
 def ask_vision(cfg: dict, image_b64: str, image_size, reference: str = "",
-               allow_search=None, max_tokens: int = 4096, timeout: float = 90.0):
+               allow_search=None, max_tokens: int = 4096, timeout: float = 90.0, cancelled=None):
     """把截图交给视觉模型作答，返回 (answer, usage)。reference 非空时作为参考、且不联网。"""
     w, h = image_size
     user_text = "这是当前电脑屏幕的截图（%dx%d），请找出其中的题目并作答。" % (w, h)
@@ -1006,14 +1014,14 @@ def ask_vision(cfg: dict, image_b64: str, image_size, reference: str = "",
         allow_search = False  # 有本地资料时确定性不联网
     tools = [{"type": "deepseek_web_search"}] if allow_search else None
     content, finish, usage = call_chat(
-        cfg, messages, tools=tools, max_tokens=max_tokens, timeout=timeout, vision=True
+        cfg, messages, tools=tools, max_tokens=max_tokens, timeout=timeout, vision=True, cancelled=cancelled
     )
     if not content and finish == "length":
         # thinking 把 max_tokens 全用完了：关掉思考再要一次答案（至少能把题答出来）
         log("empty content with finish=length (thinking used up max_tokens); retry with thinking disabled")
         content, finish, usage = call_chat(
             cfg, messages, tools=tools, max_tokens=max_tokens, timeout=timeout,
-            thinking={"type": "disabled"}, vision=True,
+            thinking={"type": "disabled"}, vision=True, cancelled=cancelled,
         )
     if not content:
         if finish == "length":
@@ -1022,7 +1030,7 @@ def ask_vision(cfg: dict, image_b64: str, image_size, reference: str = "",
     return content, usage
 
 
-def extract_question_text(cfg: dict, image_b64: str, image_size, timeout: float = 60.0) -> str:
+def extract_question_text(cfg: dict, image_b64: str, image_size, timeout: float = 60.0, cancelled=None) -> str:
     """第一遍：只把截图里的题目文字转录出来（供本地知识库匹配）。"""
     w, h = image_size
     messages = [
@@ -1040,7 +1048,7 @@ def extract_question_text(cfg: dict, image_b64: str, image_size, timeout: float 
     ]
     content, _finish, _usage = call_chat(
         cfg, messages, tools=None, max_tokens=1600, timeout=timeout,
-        thinking={"type": "disabled"}, vision=True,
+        thinking={"type": "disabled"}, vision=True, cancelled=cancelled,
     )
     content = (content or "").strip()
     content = re.sub(r"^```[a-zA-Z]*\s*", "", content)
@@ -1165,7 +1173,7 @@ def kb_stats(kb) -> dict:
     return info
 
 
-def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=None):
+def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=None, cancelled=None):
     """核心答题流程（热键 worker 与 --test-image 复用）。返回 (answer_text, meta)。
 
     * 无本地知识库：一次视觉调用，按配置联网搜索。
@@ -1192,11 +1200,13 @@ def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=
         stage("读取题目…")
         qtext = ""
         try:
-            qtext = extract_question_text(cfg, image_b64, image_size)
+            qtext = extract_question_text(cfg, image_b64, image_size, cancelled=cancelled)
         except Exception as exc:
-            log("kb extract failed: %s" % friendly_error(exc))
+            if cancelled and cancelled():
+                raise
+            log("kb extract failed: %s" % type(exc).__name__)
         qtext = (qtext or "").strip()
-        log("kb extract chars=%d head=%r" % (len(qtext), qtext[:60].replace("\n", " ")))
+        log("kb extract chars=%d" % len(qtext))
         if len(qtext) >= 6:
             qa = None
             try:
@@ -1204,8 +1214,8 @@ def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=
             except Exception:
                 log_exc("kb match")
             if qa:
-                question, answer = qa[0], qa[1]
-                log("kb match: q=%r -> a=%r" % (str(question)[:50], str(answer)[:80]))
+                answer = qa[1]
+                log("kb match")
                 meta["source"] = "qa"
                 return format_kb_answer(answer), meta
             ref = ""
@@ -1217,7 +1227,7 @@ def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=
                 log("kb retrieve chars=%d" % len(ref))
                 meta["source"] = "ref"
                 stage("DeepSeek 解题中…")
-                answer, usage = ask_vision(cfg, image_b64, image_size, reference=ref)
+                answer, usage = ask_vision(cfg, image_b64, image_size, reference=ref, cancelled=cancelled)
                 meta["usage"] = usage
                 return answer, meta
             log("kb miss (no qa match, no reference)")
@@ -1225,7 +1235,7 @@ def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=
             log("kb extract too short, skip knowledge")
 
     stage("DeepSeek 解题中…")
-    answer, usage = ask_vision(cfg, image_b64, image_size)
+    answer, usage = ask_vision(cfg, image_b64, image_size, cancelled=cancelled)
     meta["usage"] = usage
     return answer, meta
 
@@ -1272,7 +1282,10 @@ class ScreenQAApp:
         self.card_visible = False
         self._overlay_rect = None
         self._drag_off = None
-        self._saving_hotkey = False
+        self._hotkey_pending = True
+        self._active_hotkey = ""
+        self._paused = False
+        self._local_test = False
         self._gen = 0
         self._copy_reset_job = None
         self._alive = False
@@ -1448,12 +1461,16 @@ class ScreenQAApp:
         # 顶部标题
         header = tk.Frame(root, bg=BG)
         header.pack(fill="x", padx=26, pady=(18, 6))
-        tk.Label(header, text="ScreenQA", bg=BG, fg=FG, font=(FONT_FAMILY, 20, "bold")).pack(side="left")
+        tk.Label(header, text="ScreenQA", bg=BG, fg=FG, font=(FONT_FAMILY, 17, "bold")).pack(side="left")
         tk.Label(
-            header, text="Windows 桌面版 v%s" % APP_VERSION, bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 10)
+            header, text="v%s" % APP_VERSION, bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 10)
         ).pack(side="left", padx=(10, 0), pady=(9, 0), anchor="s")
         self.hotkey_status = tk.Label(header, text="", bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="e")
-        self.hotkey_status.pack(side="right", pady=(8, 0))
+        self.pause_btn = self._button(header, "暂停识别", self.toggle_pause)
+        self.pause_btn.configure(state="disabled")
+        self.pause_btn.pack(side="right", padx=(12, 0))
+        self.hotkey_status.pack(side="right", fill="x", expand=True, pady=(8, 0))
+        self.hotkey_status.bind("<Configure>", lambda e: self.hotkey_status.configure(wraplength=max(80, e.width - 8)))
 
         # 底部固定操作栏
         bottom = tk.Frame(root, bg=BG)
@@ -1462,9 +1479,10 @@ class ScreenQAApp:
             bottom, text="", bg=BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w", justify="left",
             wraplength=470,
         )
-        self.status_label.pack(side="left", fill="x", expand=True)
         self._button(bottom, "保存并应用", self.save_settings, kind="accent").pack(side="right")
         self._button(bottom, "退出程序", self.quit, kind="danger").pack(side="right", padx=(0, 10))
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self.status_label.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(80, e.width - 8)))
 
         # 滚动区域
         scroll_wrap = tk.Frame(root, bg=BG)
@@ -1658,16 +1676,19 @@ class ScreenQAApp:
         ).pack(side="left", anchor="n", pady=5)
         self._entry(hk_row, self.var_hotkey, width=16).pack(side="left", ipady=4)
         self._button(hk_row, "录制", self.record_hotkey).pack(side="left", padx=(8, 0))
+        self.test_btn = self._button(hk_row, "本地自检", self.toggle_local_test)
+        self.test_btn.pack(side="left", padx=(8, 0))
         self._hint(body, "例：ctrl+alt+q / ctrl+shift+k / alt+f8（至少一个 ctrl/alt/shift/win 修饰键）。"
                         "也可以直接在上面的输入框里手动改。")
 
+        self.activity_label = self._hint(body, "本次运行还未收到热键。自检期间按热键只检查截图，不保存图片、不上传。")
         self._row(body, "监控屏幕", lambda row: self._option_menu(row, self.var_monitor, MONITOR_LABELS), ipady=2)
         self._hint(body, "默认抓「光标所在屏幕」；有多个显示器时，想抓哪块就把鼠标移到哪块再按热键。")
 
         # ---- 自定义截屏选区 ----
         scope_default = (
             MODE_TO_CAPTURE_SCOPE["region"]
-            if (self.cfg.get("capture_mode") == "region" and self._region)
+            if self.cfg.get("capture_mode") == "region"
             else MODE_TO_CAPTURE_SCOPE["monitor"]
         )
         self.var_capture_scope = tk.StringVar(value=scope_default)
@@ -1734,7 +1755,7 @@ class ScreenQAApp:
             lambda row: self._check(row, "启用本地知识库", self.var_kb_enabled),
             ipady=0,
         )
-        self._hint(body, "先匹配题库，命中直接返回；未命中时把相关资料片段作为参考交给模型（参考时不联网）。")
+        self._hint(body, "先用视觉接口读题，再在本地匹配。命中题库则直接显示答案，命中资料则将相关摘录随截图发给模型。")
         self.kb_status = tk.Label(
             body, text="", bg=CARD_BG, fg=FG_DIM, font=(FONT_FAMILY, 9), anchor="w", justify="left",
             wraplength=640,
@@ -2023,6 +2044,9 @@ class ScreenQAApp:
         """隐藏设置窗口并进入全屏框选模式：拖出题目区域，松开保存。"""
         if self._picking:
             return
+        if self._paused or self.state == "busy":
+            self._set_status("请先恢复识别或等待当前任务结束，再录制选区。", "info")
+            return
         self._picking = True
         log("region pick started")
         try:
@@ -2035,6 +2059,7 @@ class ScreenQAApp:
             self.root.after(150, self._open_region_picker)
         except Exception:
             self._picking = False
+            self._restore_settings_window()
 
     def _open_region_picker(self):
         if not self._picking:
@@ -2043,18 +2068,11 @@ class ScreenQAApp:
             vx1, vy1, vx2, vy2 = virtual_screen_rect()
             vw, vh = max(1, vx2 - vx1), max(1, vy2 - vy1)
             self._shot_img = None
-            if ImageTk is not None:
-                try:
-                    shot = ImageGrab.grab(bbox=(vx1, vy1, vx2, vy2), all_screens=True).convert("RGB")
-                    try:
-                        from PIL import ImageEnhance
-                        shot = ImageEnhance.Brightness(shot).enhance(0.42)
-                    except Exception:
-                        pass
-                    self._shot_img = ImageTk.PhotoImage(shot)
-                except Exception:
-                    log_exc("region picker screenshot")
-                    self._shot_img = None
+            if ImageTk is None:
+                raise CaptureError("无法显示选区预览，请检查 Pillow 的 Tk 支持。")
+            from PIL import ImageEnhance
+            with grab_checked((vx1, vy1, vx2, vy2)) as shot:
+                self._shot_img = ImageTk.PhotoImage(ImageEnhance.Brightness(shot).enhance(0.42))
             picker = tk.Toplevel(self.root)
             self._picker = picker
             picker.overrideredirect(True)
@@ -2072,7 +2090,7 @@ class ScreenQAApp:
             if self._shot_img is not None:
                 canvas.create_image(0, 0, anchor="nw", image=self._shot_img)
             # 顶部提示条
-            hint = "拖动鼠标框选要识别的题目区域 · 松开完成 · Esc / 右键取消"
+            hint = "拖动框选 · 松开完成 · Esc / 右键取消 · 60 秒后自动退出"
             try:
                 f = tkfont.Font(family=FONT_FAMILY, size=12, weight="bold")
                 tw = f.measure(hint)
@@ -2163,6 +2181,8 @@ class ScreenQAApp:
                     log_exc("region pick release")
 
             def cancel(_event=None):
+                if not self._picking:
+                    return "break"
                 log("region pick cancelled")
                 self._close_picker()
                 self._picking = False
@@ -2171,6 +2191,7 @@ class ScreenQAApp:
                     self._set_status("已取消框选（未改动现有选区）", "info")
                 except Exception:
                     pass
+                return "break"
 
             self._pick_cancel_fn = cancel
             canvas.bind("<ButtonPress-1>", on_press)
@@ -2180,16 +2201,15 @@ class ScreenQAApp:
             picker.bind("<ButtonPress-3>", cancel)
             picker.bind("<Escape>", cancel)
             canvas.bind("<Escape>", cancel)
-            picker.focus_force()
-            try:
-                picker.after(80, picker.focus_force)
-            except Exception:
-                pass
-        except Exception:
-            log_exc("region picker")
+            picker.protocol("WM_DELETE_WINDOW", cancel)
+            picker.after(60000, cancel)
+            picker.focus_set()
+        except Exception as exc:
+            log("region picker failed: %s" % type(exc).__name__)
             self._close_picker()
             self._picking = False
             self._restore_settings_window()
+            self._set_status(str(exc) if isinstance(exc, CaptureError) else "选区预览失败，请重试。", "error")
 
     def _reset_pick_hint(self):
         try:
@@ -2201,6 +2221,7 @@ class ScreenQAApp:
 
     def _close_picker(self):
         p = self._picker
+        self._pick_cancel_fn = None
         self._picker = None
         self._picker_canvas = None
         self._pick_start = None
@@ -2216,7 +2237,7 @@ class ScreenQAApp:
 
     def _on_region_picked(self, region):
         self._picking = False
-        reg = clamp_region(region)
+        reg = valid_screen_region(region)
         self._restore_settings_window()
         if reg is None:
             self._set_status("框选区域太小或无效，请重新录制", "error")
@@ -2295,13 +2316,13 @@ class ScreenQAApp:
         return normalize_config(cfg)
 
     def save_settings(self):
+        if self._hotkey_pending:
+            self._set_status("正在更新热键，请稍后再保存。", "info")
+            return
         try:
             cfg = self._collect_form()
         except ValueError as exc:
             self._set_status("保存失败：%s" % exc, "error")
-            return
-        if not cfg["api_key"]:
-            self._set_status("API Key 还是空的：请先填写再保存（否则按热键会提示未配置）", "error")
             return
         try:
             parse_hotkey(cfg["hotkey"])
@@ -2319,12 +2340,16 @@ class ScreenQAApp:
                 return
             log("autostart=%s (%s)" % (want, msg))
         cfg["autostart"] = want
+        requested = cfg["hotkey"]
+        switch = not self._paused and requested != self._active_hotkey
+        if switch:
+            # 只有在收到注册成功的回执后才持久化新热键。
+            cfg["hotkey"] = self.cfg["hotkey"]
         try:
             save_config(cfg)
         except Exception as exc:
             self._set_status("保存配置失败：%s" % exc, "error")
             return
-        old_hotkey = str(self.cfg.get("hotkey") or "").strip().lower()
         self.cfg = cfg
         self._apply_overlay_style()
         self._refresh_kb()
@@ -2340,10 +2365,12 @@ class ScreenQAApp:
                 cfg["kb_enabled"], cfg["autostart"], "set" if cfg["api_key"] else "missing",
             )
         )
-        if old_hotkey != cfg["hotkey"]:
-            self._saving_hotkey = True
-            self._set_status("已保存，正在切换热键…", "info")
-            self._listener.reload(cfg["hotkey"])
+        if switch:
+            self._switch_hotkey(requested)
+        elif self._paused:
+            self._set_status("已保存。当前仍暂停，恢复识别时将注册热键。", "info")
+        elif not cfg["api_key"]:
+            self._set_status("已保存。尚未填写 API Key，可使用本地自检。", "info")
 
     def test_connection(self):
         try:
@@ -2374,7 +2401,7 @@ class ScreenQAApp:
                 ms = (time.time() - t0) * 1000
                 self.queue.put(("conn_ok", ms, (content or "").strip()[:20]))
             except Exception as exc:
-                log_exc("test_connection")
+                log("connection failed: %s" % type(exc).__name__)
                 self.queue.put(("conn_err", friendly_error(exc)))
 
         threading.Thread(target=worker, name="screenqa-conn-test", daemon=True).start()
@@ -2398,9 +2425,56 @@ class ScreenQAApp:
         except Exception:
             pass
 
+    def _switch_hotkey(self, spec):
+        self._hotkey_pending = True
+        self.pause_btn.configure(state="disabled")
+        self._set_status("正在注册热键…" if spec else "正在释放热键…")
+        self._listener.reload(spec)
+
+    def _refresh_hotkey_status(self):
+        self.pause_btn.configure(text="恢复识别" if self._paused else "暂停识别", state="normal")
+        self.test_btn.configure(text="结束自检" if self._local_test else "本地自检",
+                                state="disabled" if self._paused else "normal")
+        if self._paused:
+            self._set_hotkey_status("已暂停 · 热键已释放")
+        elif not self._active_hotkey:
+            self._set_hotkey_status("热键未生效", "error")
+        else:
+            mode = "本地自检" if self._local_test else "热键已注册"
+            self._set_hotkey_status("%s · %s" % (mode, hotkey_label(self._active_hotkey)), "ok")
+
+    def toggle_pause(self):
+        if self._hotkey_pending:
+            return
+        if not self._paused:
+            self.hide_all()
+        self._switch_hotkey(self.cfg["hotkey"] if self._paused else "")
+
+    def toggle_local_test(self):
+        if self._paused or self._hotkey_pending or not self._active_hotkey:
+            self._set_status("请先恢复识别并确认热键已注册。", "error")
+            return
+        if self.state == "busy":
+            self._set_status("请等待本次操作完成，再切换自检模式。")
+            return
+        self.hide_all()
+        self._local_test = not self._local_test
+        self._refresh_hotkey_status()
+        if self._local_test:
+            self._activity("自检中，请按 %s。只检查已保存的截屏范围，不上传。"
+                           % hotkey_label(self._active_hotkey))
+        else:
+            self._activity("自检已结束。按热键将恢复正常识别并发送截图。")
+
+    def _activity(self, text, kind="info"):
+        message = "%s  %s" % (time.strftime("%H:%M:%S"), text)
+        self.activity_label.configure(text=message, fg={"ok": OK, "error": DANGER}.get(kind, FG_DIM))
+        self._set_status(message, kind)
+
     # ---- 线程 → 主线程消息 ----
     def _enqueue_hotkey(self):
-        self.queue.put(("hotkey",))
+        # 记录按键时的模式，避免自检期间入队的按键在退出自检后发起请求。
+        self.queue.put(("hotkey", self._local_test))
 
     def _poll_queue(self):
         try:
@@ -2408,31 +2482,50 @@ class ScreenQAApp:
                 item = self.queue.get_nowait()
                 kind = item[0]
                 if kind == "hotkey":
-                    self.trigger()
+                    self.trigger(item[1])
                 elif kind == "hotkey_ready":
-                    spec = item[1] if len(item) > 1 else self.cfg.get("hotkey")
+                    spec = self._active_hotkey = item[1]
+                    self._hotkey_pending = False
+                    self._paused = not spec
+                    self._refresh_hotkey_status()
+                    if not spec:
+                        log("hotkey released")
+                        self._set_status("本次运行已暂停。已发出的请求无法撤回，后续结果不会弹出。")
+                        continue
                     log("hotkey registered: %s" % hotkey_label(spec))
-                    self._set_hotkey_status("热键生效中：%s" % hotkey_label(spec), "ok")
-                    if self.state == "busy" or self._is_saving_hotkey():
-                        self._set_status("热键已生效：%s ✓" % hotkey_label(spec), "ok")
-                    self._saving_hotkey = False
+                    self._set_status("热键已注册：%s" % hotkey_label(spec), "ok")
+                    if spec != self.cfg["hotkey"]:
+                        self.cfg["hotkey"] = spec
+                        try:
+                            save_config(self.cfg)
+                        except OSError:
+                            self._set_status("热键已生效，但写入配置失败。请检查目录写入权限。", "error")
                 elif kind == "hotkey_error":
                     msg = item[1] if len(item) > 1 else "热键不可用"
                     log("hotkey error: %s" % msg.replace("\n", " "))
-                    self._set_hotkey_status("热键未生效，请在下方更换", "error")
-                    self._set_status(msg, "error")
-                    self._saving_hotkey = False
+                    self._hotkey_pending = False
+                    self._refresh_hotkey_status()
                     if not self.root.winfo_viewable():
                         self.show_settings()
+                    if self._active_hotkey:
+                        msg += " 当前仍为 %s。" % hotkey_label(self._active_hotkey)
+                    self._set_status(msg, "error")
                 elif kind == "show_settings":
                     self.show_settings()
                 elif kind == "thinking":
                     gen = item[1]
-                    if len(item) > 2 and item[2]:
-                        self._overlay_rect = item[2]
-                    text = item[3] if len(item) > 3 else "DeepSeek 解题中…"
                     if gen == self._gen and self.state == "busy":
-                        self._show_pill(text)
+                        self._overlay_rect = item[2]
+                        if self.card_visible:
+                            self.full_text = item[3]
+                            self._fill_card()
+                        else:
+                            self._show_pill(item[3])
+                elif kind == "capture_status":
+                    _, gen, message, level = item
+                    if gen == self._gen:
+                        self.state = "idle"
+                        self._activity(message, level)
                 elif kind == "answer":
                     gen, answer = item[1], item[2]
                     if gen != self._gen:
@@ -2440,18 +2533,20 @@ class ScreenQAApp:
                     self.state = "shown"
                     self.full_text = (answer or "").strip()
                     self._render_result()
-                    log("answer shown: %s" % compact_text(self.full_text))
+                    self._activity("识别完成，已更新答案窗口。", "ok")
+                    log("answer shown")
                 elif kind == "error":
                     gen, message = item[1], item[2]
                     if gen != self._gen:
                         continue
+                    self._activity("已收到热键，识别失败。请查看错误提示。", "error")
                     self._show_error(message)
                 elif kind == "conn_ok":
                     ms, reply = item[1], item[2]
                     self.conn_btn.configure(state="normal")
                     self.conn_status.configure(text="连接正常（%.0f ms）" % ms, fg=OK)
                     self._set_status("API 连接正常 ✓ 返回：%s" % (reply or "OK"), "ok")
-                    log("connection ok %.0fms reply=%r" % (ms, reply))
+                    log("connection ok %.0fms" % ms)
                 elif kind == "conn_err":
                     self.conn_btn.configure(state="normal")
                     self.conn_status.configure(text="连接失败", fg=DANGER)
@@ -2463,19 +2558,26 @@ class ScreenQAApp:
         if self._alive:
             self.root.after(40, self._poll_queue)
 
-    def _is_saving_hotkey(self):
-        return getattr(self, "_saving_hotkey", False)
-
     # ---- 热键触发 ----
-    def trigger(self):
+    def trigger(self, local_test=False):
+        if self._paused or self._hotkey_pending or not self._active_hotkey:
+            return
         if self._picking:
             log("hotkey ignored: picking capture region")
             return
         if self.state == "busy":
             log("hotkey ignored: busy")
             return
+        local_test = local_test or self._local_test
+        log("hotkey received: %s" % ("local test" if local_test else "recognition"))
+        if not local_test and not self.cfg["api_key"]:
+            self._activity("已收到热键，未配置 API Key。可先使用本地自检。", "error")
+            self._show_error("请先打开设置填写 API Key，或开启「本地自检」。")
+            return
+        self._activity("已收到热键，正在检查截图…" if local_test else "已收到热键，正在截图…")
         self._gen += 1
         gen = self._gen
+        self._overlay_rect = None
         self.state = "busy"
         self.full_text = ""
         self.pill.withdraw()
@@ -2485,15 +2587,29 @@ class ScreenQAApp:
             self.root.update_idletasks()
         except Exception:
             pass
-        t = threading.Thread(target=self._worker, args=(gen,), name="screenqa-request", daemon=True)
+        t = threading.Thread(target=self._worker, args=(gen, dict(self.cfg), local_test),
+                             name="screenqa-request", daemon=True)
         t.start()
 
-    def _worker(self, gen: int):
+    def _worker(self, gen: int, cfg: dict, local_test: bool):
+        def cancelled():
+            return gen != self._gen
+
         try:
             time.sleep(0.16)
-            cfg = dict(self.cfg)
+            if cancelled():
+                return
             t0 = time.time()
+            if local_test:
+                rect, _ = capture_target_rect(cfg)
+                with grab_checked(rect) as img:
+                    msg = "自检收到热键，截到 %d × %d 像素，未上传。" % img.size
+                self.queue.put(("capture_status", gen, msg, "ok"))
+                log("local test: capture ok")
+                return
             b64, size, nbytes, rect = capture_screen(cfg)
+            if cancelled():
+                return
             is_region = str(cfg.get("capture_mode") or "monitor") == "region"
             # 选区模式下，胶囊/卡片显示在选区所在显示器的顶部（不遮住选区本身）
             overlay_rect = monitor_for_rect(rect) if is_region else rect
@@ -2506,14 +2622,23 @@ class ScreenQAApp:
                 kb = open_kb()
             t1 = time.time()
             answer, meta = answer_for_capture(
-                cfg, b64, size, kb,
+                cfg, b64, size, kb, cancelled=cancelled,
                 on_stage=lambda text: self.queue.put(("thinking", gen, overlay_rect, text)),
             )
+            if cancelled():
+                return
             log("answer chars=%d in %.0fms source=%s" % (len(answer), (time.time() - t1) * 1000, meta.get("source")))
             self.queue.put(("answer", gen, answer))
         except Exception as exc:
-            log_exc("worker")
-            self.queue.put(("error", gen, friendly_error(exc)))
+            if cancelled():
+                return
+            if local_test or isinstance(exc, CaptureError):
+                reason = str(exc) if isinstance(exc, CaptureError) else "本地截屏失败，请检查显示设置。"
+                log("capture stopped: %s" % reason)
+                self.queue.put(("capture_status", gen, "已收到热键，未上传。" + reason, "error"))
+            else:
+                log("recognition failed: %s" % type(exc).__name__)
+                self.queue.put(("error", gen, friendly_error(exc)))
 
     # ---- 渲染 ----
     def _render_result(self):
@@ -2521,10 +2646,6 @@ class ScreenQAApp:
         if self.card_visible:
             self._fill_card()
             self._place_card()
-            self.card.deiconify()
-            self.card.attributes("-topmost", True)
-            self.card.lift()
-            self.pill.withdraw()
         else:
             self._show_pill(compact)
 
@@ -2534,13 +2655,9 @@ class ScreenQAApp:
         if self.card_visible:
             self._fill_card()
             self._place_card()
-            self.card.deiconify()
-            self.card.attributes("-topmost", True)
-            self.card.lift()
-            self.pill.withdraw()
         else:
             self._show_pill("识别失败 · 点开")
-        log("error shown: %s" % message.replace("\n", " "))
+        log("error shown")
 
     def _overlay_bounds(self):
         rect = self._overlay_rect
@@ -2552,13 +2669,14 @@ class ScreenQAApp:
 
     def _show_pill(self, text: str):
         self.pill_label.configure(text=text)
-        self.pill.deiconify()
-        self.pill.attributes("-topmost", True)
-        self.pill.lift()
         self.pill.update_idletasks()
         left, top, width, _height = self._overlay_bounds()
         w = self.pill.winfo_reqwidth()
         self.pill.geometry("+%d+%d" % (left + max(0, (width - w) // 2), top + 28))
+        # 同一轮识别只显示一次，后续进度与结果仅更新文字和位置。
+        if self.pill.state() == "withdrawn":
+            self.pill.attributes("-topmost", True)
+            self.pill.deiconify()
 
     def _fill_card(self):
         self.card_text.configure(state="normal")
@@ -2619,13 +2737,18 @@ class ScreenQAApp:
         self.card_visible = False
         if self.state == "shown":
             self._show_pill(compact_text(self.full_text))
+        elif self.state == "busy":
+            self._show_pill(self.full_text)
 
     def hide_all(self):
+        if self.state == "busy":
+            self._gen += 1
+            self._activity("本次识别已停止。已发出的请求无法撤回。")
         self.pill.withdraw()
         self.card.withdraw()
         self.card_visible = False
-        if self.state == "shown":
-            self.state = "idle"
+        self.state = "idle"
+        self.full_text = ""
 
     def _copy_text(self):
         try:
@@ -2645,6 +2768,8 @@ class ScreenQAApp:
     # ---- 窗口显示/隐藏/退出 ----
     def show_settings(self):
         if self._picking:
+            if self._pick_cancel_fn:
+                self._pick_cancel_fn()
             return
         try:
             self.root.deiconify()
@@ -2654,7 +2779,12 @@ class ScreenQAApp:
             self.root.after(300, self._drop_topmost)
             self.root.focus_force()
             self._refresh_kb()
-            self._set_status("已就绪：按 %s 截图识题" % hotkey_label(self.cfg.get("hotkey", "")), "info")
+            if self._paused:
+                self._set_status("本次运行已暂停，热键已释放。")
+            elif self._local_test:
+                self._set_status("自检中，热键截图不上传。请在「触发与显示」查看结果或结束自检。")
+            elif self._active_hotkey:
+                self._set_status("已就绪：按 %s 截图识题" % hotkey_label(self._active_hotkey))
         except Exception:
             log_exc("show_settings")
 
@@ -2673,10 +2803,9 @@ class ScreenQAApp:
                 pass
             return
         try:
-            self.hide_all()
-        except Exception:
-            pass
-        try:
+            # 关闭设置只隐藏界面，不能打断刚刚触发的自检或识别。
+            if self.state != "busy":
+                self.hide_all()
             self.root.withdraw()
         except Exception:
             pass
@@ -2684,6 +2813,7 @@ class ScreenQAApp:
 
     # ---- 生命周期 ----
     def quit(self):
+        self._gen += 1
         if self._picking:
             try:
                 self._close_picker()
