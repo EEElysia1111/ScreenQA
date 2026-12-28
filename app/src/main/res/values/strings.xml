@@ -2,5 +2,12 @@
 <resources>
     <string name="app_name">ScreenQA</string>
     <string name="tile_label">ScreenQA 识题</string>
-    <string name="capture_service_desc">允许 ScreenQA 静默截取当前屏幕，用于识别题目并显示解析。不会保存截图到相册。</string>
+    <string name="capture_service_desc">手动触发后读取当前页面的题目文字，必要时截屏并在本地识别。设置密钥后可发送题目及相关资料，另行开启视觉识别后可发送裁剪截图。请勿在敏感页面使用。</string>
+    <string name="answer_title">题目解析</string>
+    <string name="accessibility_disconnected">无障碍服务未启用或未连接。请在系统设置中启用 ScreenQA。若已开启，请关闭后重新开启。</string>
+    <string name="setup_help">使用步骤\n1. 填入 API Key 并保存。留空时仅匹配本地题库。\n2. 授予悬浮窗权限并开启无障碍服务。\n3. 在允许读屏的页面使用快捷开关或配套的 TapTap。\n4. 点击顶部胶囊展开解析，点 × 关闭并停止后续处理。\n\n截图不保存到相册。开启视觉识别后，裁剪后的截图可能发送给所选接口。文字请求可能启用服务端搜索。请勿在敏感页面使用，仅用于学习与自测。</string>
+    <string name="connection_testing">正在测试 DeepSeek 连接…</string>
+    <string name="connection_success">连接成功，模型回复\n%1$s</string>
+    <string name="connection_failed">连接失败\n%1$s</string>
+    <string name="status_summary">当前状态\n%1$s API Key\n%2$s 悬浮窗权限\n%3$s 无障碍截屏服务\n📚 本地知识库 %4$s</string>
 </resources>

@@ -1,4 +1,5 @@
 apply plugin: 'com.android.application'
+apply plugin: 'jacoco'
 
 import java.io.FileInputStream
 import java.util.Properties
@@ -46,11 +47,36 @@ android {
         }
     }
 
-    lint {
-        abortOnError false
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            // Robolectric loads the app through its sandbox class loader.
+            jacoco.includeNoLocationClasses = true
+            jacoco.includes = ['com.dsh.screenqa.*']
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+        }
     }
 }
 
 dependencies {
     implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}
+
+jacoco {
+    toolVersion = '0.8.13'
+}
+
+tasks.register('jacocoDebugReport', JacocoReport) {
+    dependsOn 'testDebugUnitTest'
+    executionData.from(layout.buildDirectory.file('jacoco/testDebugUnitTest.exec'))
+    classDirectories.from(fileTree(layout.buildDirectory.dir('intermediates/javac/debug/compileDebugJavaWithJavac/classes')) {
+        include 'com/dsh/screenqa/**/*.class'
+    })
+    sourceDirectories.from('src/main/java')
+    reports {
+        xml.required = true
+        html.required = true
+    }
 }

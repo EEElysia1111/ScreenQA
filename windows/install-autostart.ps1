@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Creates a shortcut in the current user's Startup folder that launches
-  `pythonw.exe screenqa_win.py` without a console window at logon.
+  `pythonw.exe screenqa_win.py --minimized` without a console window at logon.
 
 .PARAMETER Remove
   Remove the startup shortcut instead of creating it.
@@ -24,37 +24,53 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$startup = [Environment]::GetFolderPath("Startup")
+$startup = if ($env:SCREENQA_STARTUP_DIR) {
+    [IO.Path]::GetFullPath($env:SCREENQA_STARTUP_DIR)
+} else {
+    [Environment]::GetFolderPath("Startup")
+}
 $lnkPath = Join-Path $startup "ScreenQA.lnk"
 $scriptPath = Join-Path $PSScriptRoot "screenqa_win.py"
-
-if ($Remove) {
-    if (Test-Path -LiteralPath $lnkPath) {
-        Remove-Item -LiteralPath $lnkPath -Force
-        Write-Host "Removed startup shortcut: $lnkPath"
-    } else {
-        Write-Host "No startup shortcut found: $lnkPath"
+$legacyArgs = '"' + $scriptPath + '"'
+$launchArgs = $legacyArgs + ' --minimized'
+if ($env:SCREENQA_DATA_DIR) {
+    $dataDir = [IO.Path]::GetFullPath($env:SCREENQA_DATA_DIR)
+    if ($dataDir -ne (Join-Path $PSScriptRoot 'data')) {
+        $launchArgs += ' --data-dir "' + $dataDir + '"'
     }
-    return
-}
-
-if (-not (Test-Path -LiteralPath $scriptPath)) {
-    throw "screenqa_win.py not found next to this script: $scriptPath"
 }
 
 if (-not $Pythonw) {
-    $cmd = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $Pythonw = $cmd.Source
-    } else {
-        $Pythonw = "pythonw.exe"
-    }
+    $Pythonw = (Get-Command "pythonw.exe" -CommandType Application -ErrorAction Stop).Source
 }
+$Pythonw = (Resolve-Path -LiteralPath $Pythonw).Path
 
+if ($Remove -and -not (Test-Path -LiteralPath $lnkPath)) {
+    Write-Host "No startup shortcut found: $lnkPath"
+    return
+}
+if (-not $Remove) {
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw "screenqa_win.py not found next to this script: $scriptPath"
+    }
+    [IO.Directory]::CreateDirectory($startup) | Out-Null
+}
 $sh = New-Object -ComObject WScript.Shell
 $lnk = $sh.CreateShortcut($lnkPath)
+if (Test-Path -LiteralPath $lnkPath) {
+    $isLink = (Get-Item -LiteralPath $lnkPath).Attributes -band [IO.FileAttributes]::ReparsePoint
+    $legacyMatch = ($lnk.Arguments -eq $legacyArgs -and $launchArgs -eq ($legacyArgs + ' --minimized'))
+    if ($isLink -or $lnk.TargetPath -ne $Pythonw -or ($lnk.Arguments -ne $launchArgs -and -not $legacyMatch)) {
+        throw "The existing shortcut belongs to another installation or data directory. It was not changed."
+    }
+}
+if ($Remove) {
+    Remove-Item -LiteralPath $lnkPath
+    Write-Host "Removed startup shortcut: $lnkPath"
+    return
+}
 $lnk.TargetPath = $Pythonw
-$lnk.Arguments = '"' + $scriptPath + '"'
+$lnk.Arguments = $launchArgs
 $lnk.WorkingDirectory = $PSScriptRoot
 $lnk.WindowStyle = 7
 $lnk.Description = "ScreenQA for Windows - hotkey screenshot question helper"
@@ -74,5 +90,5 @@ try {
 
 Write-Host "Created startup shortcut: $lnkPath"
 Write-Host "  Target : $Pythonw"
-Write-Host "  Args   : `"$scriptPath`""
+Write-Host "  Args   : $launchArgs"
 Write-Host "If pythonw.exe is not in PATH for other users, pass -Pythonw <full path to pythonw.exe>."

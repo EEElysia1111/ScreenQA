@@ -491,10 +491,39 @@ class ParsingTests(KnowledgeBaseTestCase):
         # The replacement characters are not punctuation, so the question is
         # still matchable through the containment floor (0.8 >= 0.72).
         self.assertEqual(kb.match("下列哪个是质数"), qas[0])
-        self.assertEqual(len(kb.chunks()), 1)
+        self.assertEqual(len(kb.chunks()), 2)
+        self.assertNotIn("abc", kb.retrieve("下列哪个是质数"))
 
 
 class MatchTests(KnowledgeBaseTestCase):
+    def test_numeric_operators_and_parentheses_cannot_share_a_direct_answer(self):
+        bank = self.make_kb({"math.txt": (
+            "计算表达式 12+3 的值是多少？|15\n"
+            "计算表达式 12-3 的值是多少？|9\n"
+            "请计算下面的算式 (12+3)*4 的结果|60\n"
+            "请计算下面的算式 12+3*4 的结果|24\n"
+            "请计算下面的算式 1.2+3 的结果|4.2\n"
+        )})
+        self.assertEqual(bank.match("计算表达式 12 - 3 的值是多少？")[1], "9")
+        self.assertEqual(bank.match("计算表达式 12＋3 的值是多少？")[1], "15")
+        self.assertEqual(bank.match("请计算下面的算式 12+3×4 的结果")[1], "24")
+        self.assertEqual(bank.match("请计算下面的算式 (12 + 3) × 4 的结果")[1], "60")
+        self.assertEqual(bank.match("请计算下面的算式 1.2+3 的结果")[1], "4.2")
+        for expr in ("12/3", "123", "12=3", "12%3", "12+30", "1.2+3"):
+            with self.subTest(expr=expr):
+                self.assertIsNone(bank.match(f"计算表达式 {expr} 的值是多少？"))
+
+    def test_long_query_reuses_grams_and_keeps_the_first_best_answer(self):
+        query = "关于自然界中的植物光合作用" * 100
+        data = "".join(f"完全无关的问题编号{n}|other\n" for n in range(300))
+        data += f"{query}|first\n{query}|second\n"
+        bank = self.make_kb({"large.txt": data})
+        bank.reload()
+        original = knowledge._grams_from_normalized
+        with mock.patch.object(knowledge, "_grams_from_normalized", wraps=original) as grams:
+            self.assertEqual(bank.match(query), (query, "first"))
+            self.assertLessEqual(sum(c.args[0] == query for c in grams.call_args_list), 2)
+
     def setUp(self) -> None:
         super().setUp()
         self.kb = self.make_kb(
@@ -826,6 +855,18 @@ class SnapshotAndStatusTests(KnowledgeBaseTestCase):
 
 
 class ReloadTests(KnowledgeBaseTestCase):
+    def test_file_added_mid_load_is_found_by_the_next_query(self):
+        bank = self.make_kb({"first.txt": "第一份文本的内容"})
+        chunk = knowledge.chunk_text
+
+        def append_second(text):
+            self.write_file(bank.dir / "late.txt", "后来增加的一道题|found")
+            return chunk(text)
+
+        with mock.patch.object(knowledge, "chunk_text", side_effect=append_second):
+            bank.reload()
+        self.assertEqual(bank.match("后来增加的一道题"), ("后来增加的一道题", "found"))
+
     def test_same_size_edit_is_detected_only_when_mtime_changes(self):
         path = self.kb_path("mtime")
         a = self.write_file(path / "a.txt", "题目一测试内容|答案甲\n")
@@ -861,13 +902,14 @@ class ReloadTests(KnowledgeBaseTestCase):
         # Adding a file is picked up on the next query.
         b = self.write_file(path / "b.txt", "题目二测试内容|答案乙\n")
         self.assertEqual(kb.match("题目二测试内容"), ("题目二测试内容", "答案乙"))
-        self.assertEqual(kb.status, "2 题 / 1 段")
+        # Separate files no longer share a reference chunk.
+        self.assertEqual(kb.status, "2 题 / 2 段")
 
         # Appending a line to an existing file is picked up as well.
         self.write_file(a, "题目一测试内容|答案甲\n题目三测试内容|答案丙\n")
         self.assertEqual(kb.match("题目三测试内容"), ("题目三测试内容", "答案丙"))
         self.assertEqual(kb.match("题目一测试内容"), ("题目一测试内容", "答案甲"))
-        self.assertEqual(kb.status, "3 题 / 1 段")
+        self.assertEqual(kb.status, "3 题 / 2 段")
 
         # Deleting a file removes its entries.
         b.unlink()
@@ -1135,7 +1177,7 @@ class FlowAndConcurrencyTests(KnowledgeBaseTestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(worker, range(4)))
         self.assertEqual(errors, [])
-        self.assertEqual(kb.status, "1 题 / 1 段")
+        self.assertEqual(kb.status, "1 题 / 2 段")
 
 
 if __name__ == "__main__":

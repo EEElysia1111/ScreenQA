@@ -7,22 +7,45 @@ import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
 
+import com.google.android.gms.tasks.Task;
 import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 
 import java.io.ByteArrayOutputStream;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class QuestionProcessor {
 
     private static final String TAG = "ScreenQA";
     private static final AtomicInteger LATEST_REQUEST = new AtomicInteger(0);
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    static final Executor WORKER = Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "screenqa-lookup"));
+    // Only the latest frame waits for a lookup. A running worker owns its bitmap.
+    private static final AtomicReference<Bitmap> WAITING_FRAME = new AtomicReference<>();
     private static TextRecognizer recognizer;
+
+    interface OcrEngine {
+        Task<Text> recognize(Bitmap image);
+    }
+
+    private static OcrEngine ocrEngine = image -> {
+        if (recognizer == null) {
+            recognizer = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+        }
+        return recognizer.process(InputImage.fromBitmap(image, 0));
+    };
 
     /** Breathing room for reasoning models: reasoning tokens count in max_tokens. */
     private static final int MAX_TOKENS_CHAT = 2048;
@@ -45,12 +68,12 @@ public final class QuestionProcessor {
 
     /** Entry point for the accessibility-tree fast path. */
     public static void processText(Context context, String nodeText) {
-        start(context, null, nodeText, null);
+        processFrame(context, null, nodeText, null);
     }
 
     /** Entry point for the OCR fallback (bitmap only). */
     public static void process(Context context, Bitmap bitmap) {
-        start(context, bitmap, null, null);
+        processFrame(context, bitmap, null, null);
     }
 
     /**
@@ -58,26 +81,30 @@ public final class QuestionProcessor {
      * screenshot and try again when the page was still loading.
      */
     public static void process(Context context, Bitmap bitmap, OnUnusable onUnusable) {
-        start(context, bitmap, null, onUnusable);
+        processFrame(context, bitmap, null, onUnusable);
     }
 
-    private static void start(Context context, Bitmap bitmap, String nodeText, OnUnusable onUnusable) {
+    static void processFrame(Context context, Bitmap bitmap, String nodeText, OnUnusable onUnusable) {
         final int requestId = LATEST_REQUEST.incrementAndGet();
+        recycle(WAITING_FRAME.getAndSet(null));
         Context app = context.getApplicationContext();
-        OverlayManager.setContext(app);
         if (nodeText == null) {
             nodeText = ScreenCaptureService.extractText();
         }
+        if (nodeText == null) {
+            recycle(bitmap);
+            OverlayManager.showError("当前窗口不适合识别，已停止读屏。");
+            return;
+        }
         if (isUsable(nodeText)) {
             OverlayManager.showLoading();
-            handle(app, nodeText, requestId, null, onUnusable);
+            queueAnswer(app, nodeText, requestId, bitmap, true, onUnusable);
             return;
         }
         if (bitmap == null) {
             if (isLatest(requestId)) {
                 if (!ScreenCaptureService.isConnected()) {
-                    OverlayManager.showError(
-                            "无障碍服务未启用。\n打开 ScreenQA 设置 → 开启「无障碍服务」，然后再按一次。");
+                    OverlayManager.showError(app.getString(R.string.accessibility_disconnected));
                 } else {
                     OverlayManager.showError(
                             "没有拿到屏幕内容，也没能从页面读取到题目。\n请确认页面已经加载完成，然后再按一次。");
@@ -85,68 +112,110 @@ public final class QuestionProcessor {
             }
             return;
         }
-        Log.i(TAG, "node text unusable (len=" + (nodeText == null ? 0 : nodeText.length())
+        Log.i(TAG, "node text unusable (len=" + nodeText.length()
                 + "), falling back to OCR, bitmap=" + bitmap.getWidth() + "x" + bitmap.getHeight());
         OverlayManager.showLoading();
         recognizeWithScale(app, bitmap, 1.6f, 0, requestId, onUnusable);
     }
 
+    private static void recycle(Bitmap bitmap) {
+        if (bitmap != null && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
+    }
+
     private static void recognizeWithScale(Context app, Bitmap bitmap, float scale, int attempt,
                                            int requestId, OnUnusable onUnusable) {
         if (!isLatest(requestId)) {
+            recycle(bitmap);
             return;
         }
         Bitmap prepared = prepare(bitmap, scale);
-        if (recognizer == null) {
-            recognizer = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+        try {
+            ocrEngine.recognize(prepared).addOnCompleteListener(result -> {
+                if (prepared != bitmap) {
+                    recycle(prepared);
+                }
+                if (!isLatest(requestId)) {
+                    recycle(bitmap);
+                    return;
+                }
+                Text recognized = result.isSuccessful() ? result.getResult() : null;
+                String text = recognized == null ? null : recognized.getText();
+                boolean strong = isUsable(text);
+                if (attempt == 0 && !strong) {
+                    recognizeWithScale(app, bitmap, 2.2f, 1, requestId, onUnusable);
+                    return;
+                }
+                queueAnswer(app, text, requestId, bitmap, strong || hasEnoughText(text), onUnusable);
+            });
+        } catch (RuntimeException e) {
+            if (prepared != bitmap) {
+                recycle(prepared);
+            }
+            recycle(bitmap);
+            OverlayManager.showError("无法启动本地文字识别，请稍后再试。");
         }
-        recognizer.process(InputImage.fromBitmap(prepared, 0))
-                .addOnSuccessListener(result -> {
-                    if (!isLatest(requestId)) {
-                        return;
-                    }
-                    String text = result.getText();
-                    boolean strong = isUsable(text);
-                    // On the second pass also accept "loose" text (e.g. plain
-                    // prose without '?'/options) so a retry still yields an answer.
-                    boolean usable = strong || (attempt > 0 && hasEnoughText(text));
-                    if (attempt == 0 && !strong) {
-                        // Thin / low-contrast text is often missed on the first
-                        // pass; retry with a stronger upscale.
-                        recognizeWithScale(app, bitmap, 2.2f, 1, requestId, onUnusable);
-                        return;
-                    }
-                    Log.i(TAG, "OCR result len=" + (text == null ? 0 : text.length())
-                            + " attempt=" + attempt + " strong=" + strong + " usable=" + usable);
-                    if (usable) {
-                        handle(app, text, requestId, bitmap, onUnusable);
-                    } else {
-                        // OCR found nothing useful: let the vision model look at
-                        // the screenshot before we ask the pipeline to retake it.
-                        visionOnOcrFailure(app, bitmap, text, requestId, onUnusable);
-                    }
-                })
-                .addOnFailureListener(e -> {
-                    if (!isLatest(requestId)) {
-                        return;
-                    }
-                    if (attempt == 0) {
-                        recognizeWithScale(app, bitmap, 2.2f, 1, requestId, onUnusable);
-                        return;
-                    }
-                    visionOnOcrFailure(app, bitmap, null, requestId, onUnusable);
-                });
     }
 
-    private static String buildNoTextError(String text) {
-        String trimmed = text == null ? "" : text.trim();
+    private static String buildNoTextError() {
         StringBuilder builder = new StringBuilder("没有识别到题目文字。\n");
         builder.append("可能原因：页面还在加载、题目在图片里、或当前页面被遮挡。\n");
-        builder.append("稍等一下再按一次；如果一直失败，请把下面的文字发给我。");
-        if (!trimmed.isEmpty()) {
-            builder.append("\n\n识别到的文字：\n").append(truncate(trimmed, 200));
-        }
+        builder.append("请确认页面内容清晰后再试。");
         return builder.toString();
+    }
+
+    static void cancel() {
+        LATEST_REQUEST.incrementAndGet();
+        recycle(WAITING_FRAME.getAndSet(null));
+    }
+
+    private static void postIfCurrent(int id, Runnable action) {
+        MAIN.post(() -> {
+            if (isLatest(id)) action.run();
+        });
+    }
+
+    /** File reads, matching, retrieval and JPEG encoding must not block the overlay. */
+    private static void queueAnswer(Context app, String text, int id, Bitmap frame,
+                                    boolean readable, OnUnusable retry) {
+        recycle(WAITING_FRAME.getAndSet(frame));
+        WORKER.execute(() -> {
+            if (frame != null && !WAITING_FRAME.compareAndSet(frame, null)) {
+                return; // Superseded before the worker claimed it.
+            }
+            try {
+                if (!isLatest(id)) return;
+                if (readable) {
+                    handle(app, text, id, frame);
+                } else {
+                    visionOnOcrFailure(app, frame, text, id, retry);
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "local processing failed: " + e.getClass().getSimpleName());
+                postIfCurrent(id, () -> OverlayManager.showError("处理题目失败，请检查题库或稍后再试。"));
+            } finally {
+                recycle(frame);
+            }
+        });
+    }
+
+    private abstract static class CurrentRequest implements DeepSeekClient.Callback {
+        private final int id;
+
+        CurrentRequest(int id) {
+            this.id = id;
+        }
+
+        @Override public boolean isActive() {
+            return isLatest(id);
+        }
+
+        @Override public void onRejected(String message) {
+            if (isActive()) {
+                OverlayManager.showError(message);
+            }
+        }
     }
 
     private static boolean isLatest(int requestId) {
@@ -359,20 +428,20 @@ public final class QuestionProcessor {
         return digits;
     }
 
-    /** Removes the status bar / nav bar, applies grayscale + contrast, then scales up. */
+    /** Draw directly from the cropped area so the second OCR pass does not keep a third bitmap. */
     private static Bitmap prepare(Bitmap bitmap, float scale) {
+        Bitmap out = null;
         try {
             int top = (int) (bitmap.getHeight() * 0.035f);
-            int bottom = (int) (bitmap.getHeight() * 0.965f);
-            Bitmap base = bitmap;
-            boolean cropped = false;
-            if (bottom > top) {
-                base = Bitmap.createBitmap(bitmap, 0, top, bitmap.getWidth(), bottom - top);
-                cropped = true;
-            }
-            int width = Math.max(1, Math.round(base.getWidth() * scale));
-            int height = Math.max(1, Math.round(base.getHeight() * scale));
-            Bitmap out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            int bottom = Math.max(top + 1, (int) (bitmap.getHeight() * 0.965f));
+            Rect crop = new Rect(0, top, bitmap.getWidth(), bottom);
+            // Cap the temporary ARGB buffer at about 24 MB / 40 MB on large displays.
+            double maxPixels = scale < 2 ? 6_000_000 : 10_000_000;
+            double limit = Math.sqrt(maxPixels / ((double) crop.width() * crop.height()));
+            double ratio = Math.min(scale, limit);
+            int width = Math.max(1, (int) Math.round(crop.width() * ratio));
+            int height = Math.max(1, (int) Math.round(crop.height() * ratio));
+            out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(out);
             Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
             ColorMatrix matrix = new ColorMatrix();
@@ -387,13 +456,11 @@ public final class QuestionProcessor {
             };
             matrix.postConcat(new ColorMatrix(contrastMatrix));
             paint.setColorFilter(new ColorMatrixColorFilter(matrix));
-            canvas.drawBitmap(base, null, new Rect(0, 0, width, height), paint);
-            if (cropped && !base.isRecycled()) {
-                base.recycle();
-            }
+            canvas.drawBitmap(bitmap, crop, new Rect(0, 0, width, height), paint);
             return out;
-        } catch (Exception e) {
-            Log.w(TAG, "prepare bitmap failed", e);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            recycle(out);
+            Log.w(TAG, "prepare bitmap failed: " + e.getClass().getSimpleName());
             return bitmap;
         }
     }
@@ -417,7 +484,7 @@ public final class QuestionProcessor {
         return t.replaceAll("\\s+", " ").trim();
     }
 
-    private static void handle(Context context, String text, int requestId, Bitmap bitmap, OnUnusable onUnusable) {
+    private static void handle(Context context, String text, int requestId, Bitmap bitmap) {
         if (!isLatest(requestId)) {
             return;
         }
@@ -425,45 +492,47 @@ public final class QuestionProcessor {
                 .replaceAll("[\\t ]+", " ")
                 .replaceAll("\\n{3,}", "\n\n")
                 .trim();
-        if (cleaned.length() < 5) {
-            OverlayManager.showError("没有识别到足够的文字，请确认题目在屏幕内。");
-            return;
-        }
-        if (!Prefs.hasKey(context)) {
-            OverlayManager.showError(
-                    "还没有填 DeepSeek API Key。\n打开 ScreenQA 设置填入后重试。\n\n识别到的文字：\n"
-                            + truncate(cleaned, 300));
+        if (cleaned.length() < 5 && !isUsable(cleaned)) {
+            postIfCurrent(requestId, () -> OverlayManager.showError("没有识别到足够的文字，请确认题目在屏幕内。"));
             return;
         }
         String stripped = stripUiNoise(cleaned);
         String queryText = stripped.length() >= 5 ? stripped : cleaned;
         String qa = LocalKnowledge.match(context, queryText);
+        if (!isLatest(requestId)) return;
         if (qa != null) {
             Log.i(TAG, "local KB hit, answerChars=" + qa.length());
             String answer = qa.startsWith("答案") ? qa : "答案：" + qa;
-            OverlayManager.showAnswer(answer + "\n\n（来自本地题库）");
+            postIfCurrent(requestId, () -> OverlayManager.showAnswer(answer + "\n\n（来自本地题库）"));
+            return;
+        }
+        Prefs.Access access = Prefs.access(context);
+        if (access.key.isEmpty()) {
+            postIfCurrent(requestId, () -> OverlayManager.showError(access.failed
+                    ? "密钥读取或迁移失败，已停止联网。请在设置中检查密钥。"
+                    : "本地题库未命中。需要在线解答时请在设置中填写 API Key。"));
             return;
         }
         String reference = LocalKnowledge.retrieve(context, queryText, 4, 2500);
+        if (!isLatest(requestId)) return;
         final String chatModel = Prefs.model(context);
         final String reasonerModel = Prefs.reasonerModel(context);
-        final boolean figure = bitmap != null && containsAny(cleaned, FIGURE_WORDS);
+        final boolean figure = bitmap != null && Prefs.allowVision(context)
+                && containsAny(cleaned, FIGURE_WORDS);
         final boolean useReasoner = !figure && shouldUseReasoner(cleaned);
         final String model = useReasoner ? reasonerModel : chatModel;
-        Log.i(TAG, "handle text=" + cleaned.length() + " chars, reasoner=" + useReasoner
-                + ", model=" + model + ", refChars=" + (reference == null ? 0 : reference.length())
-                + ", figure=" + figure
-                + ", textHead=" + cleaned.substring(0, Math.min(80, cleaned.length())).replace('\n', ' '));
+        Log.i(TAG, "handle chars=" + cleaned.length() + " reasoner=" + useReasoner
+                + " refChars=" + reference.length() + " figure=" + figure);
         if (figure) {
-            askVision(context, cleaned, reference, bitmap, requestId, chatModel, reasonerModel);
+            askVision(access, Prefs.visionModel(context), cleaned, reference, bitmap, requestId, chatModel, reasonerModel);
             return;
         }
-        OverlayManager.showThinking(useReasoner);
-        ask(context, cleaned, reference, model, useReasoner, chatModel, requestId);
+        postIfCurrent(requestId, () -> OverlayManager.showThinking(useReasoner));
+        ask(access, cleaned, reference, model, useReasoner, chatModel, requestId);
     }
 
     /** Figure question: let the vision model read the screenshot; fall back to text on failure. */
-    private static void askVision(final Context context, final String text, final String reference,
+    private static void askVision(Prefs.Access access, String visionModel, String text, String reference,
                                   final Bitmap bitmap, final int requestId,
                                   final String chatModel, final String reasonerModel) {
         if (!isLatest(requestId)) {
@@ -472,8 +541,8 @@ public final class QuestionProcessor {
         String image = encodeImage(bitmap);
         if (image == null) {
             boolean useReasoner = shouldUseReasoner(text);
-            OverlayManager.showThinking(useReasoner);
-            ask(context, text, reference, useReasoner ? reasonerModel : chatModel,
+            postIfCurrent(requestId, () -> OverlayManager.showThinking(useReasoner));
+            ask(access, text, reference, useReasoner ? reasonerModel : chatModel,
                     useReasoner, chatModel, requestId);
             return;
         }
@@ -481,28 +550,30 @@ public final class QuestionProcessor {
         if (reference != null && !reference.isEmpty()) {
             userText += "\n\n【本地资料摘录（可能相关，若无关请忽略）】\n" + reference;
         }
-        OverlayManager.showThinking(false);
-        DeepSeekClient.askVision(Prefs.apiKey(context), Prefs.baseUrl(context), Prefs.visionModel(context),
-                userText, image, new DeepSeekClient.Callback() {
+        postIfCurrent(requestId, () -> OverlayManager.showThinking(false));
+        DeepSeekClient.askVision(access.key, access.endpoint, visionModel,
+                userText, image, new CurrentRequest(requestId) {
                     @Override
                     public void onSuccess(String answer) {
                         Log.i(TAG, "vision callback onSuccess, latest=" + isLatest(requestId)
                                 + ", chars=" + answer.length());
                         if (isLatest(requestId)) {
-                            OverlayManager.showAnswer(answer);
+                            if (answer.contains("信息不足")) {
+                                onError("信息不足");
+                            } else {
+                                OverlayManager.showAnswer(answer);
+                            }
                         }
                     }
 
                     @Override
                     public void onError(String message) {
-                        Log.w(TAG, "vision callback onError, latest=" + isLatest(requestId)
-                                + ", msg=" + message);
                         if (!isLatest(requestId)) {
                             return;
                         }
                         boolean useReasoner = shouldUseReasoner(text);
                         OverlayManager.showThinking(useReasoner);
-                        ask(context, text, reference, useReasoner ? reasonerModel : chatModel,
+                        ask(access, text, reference, useReasoner ? reasonerModel : chatModel,
                                 useReasoner, chatModel, requestId);
                     }
                 });
@@ -519,9 +590,9 @@ public final class QuestionProcessor {
         if (!isLatest(requestId)) {
             return;
         }
-        if (!Prefs.hasKey(context)) {
-            OverlayManager.showError(
-                    "还没有填 DeepSeek API Key。\n打开 ScreenQA 设置填入后重试。");
+        Prefs.Access access = Prefs.allowVision(context) ? Prefs.access(context) : null;
+        if (access == null || access.key.isEmpty()) {
+            postIfCurrent(requestId, () -> finishUnusable(onUnusable));
             return;
         }
         String trimmed = ocrText == null ? "" : ocrText.trim();
@@ -529,6 +600,7 @@ public final class QuestionProcessor {
         String reference = trimmed.length() >= 4
                 ? LocalKnowledge.retrieve(context, strippedOcr.length() >= 4 ? strippedOcr : trimmed, 2, 1200)
                 : "";
+        if (!isLatest(requestId)) return;
         String userText;
         if (trimmed.length() >= 4) {
             userText = "题目文本（OCR 识别结果，可能有错字或遗漏，仅供参照；请以图片为准）：\n" + trimmed;
@@ -540,12 +612,12 @@ public final class QuestionProcessor {
         }
         String image = encodeImage(bitmap);
         if (image == null) {
-            finishUnusable(ocrText, onUnusable);
+            postIfCurrent(requestId, () -> finishUnusable(onUnusable));
             return;
         }
-        OverlayManager.showThinking(false);
-        DeepSeekClient.askVision(Prefs.apiKey(context), Prefs.baseUrl(context), Prefs.visionModel(context),
-                userText, image, new DeepSeekClient.Callback() {
+        postIfCurrent(requestId, () -> OverlayManager.showThinking(false));
+        DeepSeekClient.askVision(access.key, access.endpoint, Prefs.visionModel(context),
+                userText, image, new CurrentRequest(requestId) {
                     @Override
                     public void onSuccess(String answer) {
                         Log.i(TAG, "vision fallback onSuccess, latest=" + isLatest(requestId)
@@ -553,8 +625,8 @@ public final class QuestionProcessor {
                         if (!isLatest(requestId)) {
                             return;
                         }
-                        if (answer.contains("信息不足") || answer.trim().length() < 6) {
-                            finishUnusable(ocrText, onUnusable);
+                        if (answer.contains("信息不足") || answer.trim().isEmpty()) {
+                            finishUnusable(onUnusable);
                         } else {
                             OverlayManager.showAnswer(answer);
                         }
@@ -562,21 +634,19 @@ public final class QuestionProcessor {
 
                     @Override
                     public void onError(String message) {
-                        Log.w(TAG, "vision fallback onError, latest=" + isLatest(requestId)
-                                + ", msg=" + message);
                         if (!isLatest(requestId)) {
                             return;
                         }
-                        finishUnusable(ocrText, onUnusable);
+                        finishUnusable(onUnusable);
                     }
                 });
     }
 
-    private static void finishUnusable(String ocrText, OnUnusable onUnusable) {
+    private static void finishUnusable(OnUnusable onUnusable) {
         if (onUnusable != null) {
             onUnusable.onUnusable();
         } else {
-            OverlayManager.showError(buildNoTextError(ocrText));
+            OverlayManager.showError(buildNoTextError());
         }
     }
 
@@ -602,24 +672,26 @@ public final class QuestionProcessor {
                 base = scaled;
             }
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            base.compress(Bitmap.CompressFormat.JPEG, 82, out);
+            if (!base.compress(Bitmap.CompressFormat.JPEG, 82, out)) {
+                return null;
+            }
             Log.i(TAG, "vision image " + base.getWidth() + "x" + base.getHeight()
                     + " jpeg=" + out.size() + " bytes");
             return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
-        } catch (Exception e) {
-            Log.w(TAG, "encodeImage failed", e);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            Log.w(TAG, "encodeImage failed: " + e.getClass().getSimpleName());
             return null;
         } finally {
             if (scaled != null && !scaled.isRecycled()) {
                 scaled.recycle();
             }
-            if (cropped != null && !cropped.isRecycled()) {
+            if (cropped != null && cropped != bitmap && !cropped.isRecycled()) {
                 cropped.recycle();
             }
         }
     }
 
-    private static void ask(Context context, String text, String reference, String model,
+    private static void ask(Prefs.Access access, String text, String reference, String model,
                             boolean useReasoner, String chatModel, int requestId) {
         if (!isLatest(requestId)) {
             return;
@@ -633,11 +705,11 @@ public final class QuestionProcessor {
         // Web search is only offered when nothing relevant was found locally: a KB hit
         // must be answered from the KB deterministically (prompt alone was not reliable).
         boolean withTools = !hasReference;
-        Log.i(TAG, "ask model=" + model + " refChars=" + (hasReference ? reference.length() : 0)
+        Log.i(TAG, "ask refChars=" + (hasReference ? reference.length() : 0)
                 + " webSearch=" + withTools + " maxTokens=" + maxTokens);
-        DeepSeekClient.ask(Prefs.apiKey(context), Prefs.baseUrl(context), model, userText,
+        DeepSeekClient.ask(access.key, access.endpoint, model, userText,
                 withTools, maxTokens,
-                new DeepSeekClient.Callback() {
+                new CurrentRequest(requestId) {
                     @Override
                     public void onSuccess(String answer) {
                         Log.i(TAG, "deepseek callback onSuccess, latest=" + isLatest(requestId)
@@ -649,14 +721,12 @@ public final class QuestionProcessor {
 
                     @Override
                     public void onError(String message) {
-                        Log.w(TAG, "deepseek callback onError, latest=" + isLatest(requestId)
-                                + ", reasoner=" + useReasoner + ", msg=" + message);
                         if (!isLatest(requestId)) {
                             return;
                         }
                         if (useReasoner && !model.equals(chatModel)) {
                             OverlayManager.showThinking(false);
-                            ask(context, text, reference, chatModel, false, chatModel, requestId);
+                            ask(access, text, reference, chatModel, false, chatModel, requestId);
                         } else {
                             OverlayManager.showError(message);
                         }
@@ -672,13 +742,7 @@ public final class QuestionProcessor {
                 || text.contains("单选题")
                 || text.contains("多选题")
                 || text.contains("判断题");
-        int options = 0;
-        for (String letter : new String[]{"A", "B", "C", "D"}) {
-            if (text.matches("(?s).*(?:^|\\n)\\s*" + letter + "\\s*[\\.、．:：].*")) {
-                options++;
-            }
-        }
-        if (choice || options >= 2) {
+        if (choice || countOptionMarkers(text) >= 2) {
             return false;
         }
         return text.contains("填空")
@@ -693,9 +757,5 @@ public final class QuestionProcessor {
                 || text.contains("证明题")
                 || text.contains("____")
                 || text.contains("___");
-    }
-
-    private static String truncate(String text, int max) {
-        return text.length() <= max ? text : text.substring(0, max) + "…";
     }
 }

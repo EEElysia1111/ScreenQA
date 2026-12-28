@@ -34,8 +34,14 @@ captures/
 # Python
 __pycache__/
 *.pyc
+.coverage
+.coverage.*
+htmlcov/
+coverage.json
 
-# Windows portable runtime data (config with API key, KB, logs)
+# Windows runtime data (config, encrypted credentials, KB, logs)
+*.dpapi
+*.gcm
 windows/data/
 windows/build/
 windows/dist/

@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
-import android.os.Process;
 import android.util.Log;
 
 public class CaptureReceiver extends BroadcastReceiver {
@@ -14,21 +13,7 @@ public class CaptureReceiver extends BroadcastReceiver {
     private static final String TAG = "ScreenQA";
     public static final String ACTION = "com.dsh.screenqa.CAPTURE";
 
-    /**
-     * 允许触发截屏的发送方：
-     * - com.kieronquinn.app.taptap：TapTap 补丁版（正常使用）
-     * - com.android.shell：adb shell am broadcast，用于开发和自测
-     * 只在 Android 14+ 能校验（BroadcastReceiver#getSentFromPackage）。
-     *
-     * <p>注意：Android 17 起发送方必须显式通过
-     * {@code BroadcastOptions.setShareIdentityEnabled(true)} 才会共享身份，
-     * 默认 getSentFromPackage() 返回 null、getSentFromUid() 返回 -1。
-     * TapTap 补丁版没有开启共享，所以拿不到身份时放行（见 isAllowedSender）。
-     */
-    private static final String[] ALLOWED_SENDERS = {
-            "com.kieronquinn.app.taptap",
-            "com.android.shell"
-    };
+    static final String TAPTAP = "com.kieronquinn.app.taptap";
 
     /** 两次触发的最小间隔。 */
     private static final long MIN_INTERVAL_MS = 1200L;
@@ -43,7 +28,7 @@ public class CaptureReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (!ACTION.equals(intent.getAction())) {
+        if (intent == null || !ACTION.equals(intent.getAction())) {
             return;
         }
         Context app = context.getApplicationContext();
@@ -53,81 +38,53 @@ public class CaptureReceiver extends BroadcastReceiver {
             sender = getSentFromPackage();
             senderUid = getSentFromUid();
         }
-        boolean allowed = isAllowedSender(app, sender, senderUid);
-        Log.i(TAG, "capture broadcast sender=" + sender + " uid=" + senderUid
-                + " allowed=" + allowed + " pending=" + CapturePipeline.isPending());
-        if (!allowed) {
-            Log.i(TAG, "capture broadcast ignored: sender not allowed");
+        if (!isAllowedSender(app, sender, senderUid) || CapturePipeline.isPending()) {
             return;
         }
-        if (!allowByRateLimit(app)) {
+        if (!allowByRateLimit(Prefs.rateLimits(app), System.currentTimeMillis())) {
             Log.i(TAG, "capture broadcast ignored: rate limited");
             return;
         }
-        if (CapturePipeline.isPending()) {
-            // A capture is already waiting for text; bail out instead of restarting.
-            Log.i(TAG, "capture broadcast ignored: pipeline busy");
-            return;
-        }
-        Log.i(TAG, "capture broadcast accepted");
         CapturePipeline.start(app);
     }
 
-    /**
-     * Android 14 起广播可以拿到发送方包名，只放行 TapTap 补丁与 adb shell。
-     * 更低版本没有可靠 API，只能依赖限流，见 SECURITY.md 的已知限制。
-     *
-     * <p>Android 17 起身份默认不共享（发送方未调用
-     * BroadcastOptions#setShareIdentityEnabled(true) 时包名为 null、UID 为 -1），
-     * 真实 TapTap 广播就属于这种情况；此时无法区分发送方，只能放行，
-     * 由频率限制与管线去重兜底。拿得到身份时仍按白名单校验。
-     */
-    private boolean isAllowedSender(Context app, String sender, int senderUid) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return true;
+    // The manifest enforces same-signature permission on every API level.
+    // Anonymous senders also require explicit consent. Known senders must match
+    // the installed companion, including in debuggable builds.
+    static boolean isAllowedSender(Context app, String sender, int uid) {
+        if (sender == null && uid < 0) {
+            return Prefs.allowLegacyTrigger(app);
         }
-        if (sender == null && senderUid <= 0) {
-            return true;
-        }
-        if (sender != null) {
-            for (String allowed : ALLOWED_SENDERS) {
-                if (allowed.equals(sender)) {
-                    return true;
-                }
-            }
-        }
-        return isAllowedUid(app, senderUid);
-    }
-
-    private boolean isAllowedUid(Context app, int uid) {
-        if (uid <= 0) {
+        if (uid <= 0 || (sender != null && !TAPTAP.equals(sender))) {
             return false;
-        }
-        if (uid == Process.SHELL_UID) {
-            return true;
         }
         try {
-            int taptapUid = app.getPackageManager()
-                    .getPackageUid("com.kieronquinn.app.taptap", 0);
-            return uid == taptapUid;
-        } catch (PackageManager.NameNotFoundException e) {
+            return app.getPackageManager().getPackageUid(TAPTAP, 0) == uid;
+        } catch (PackageManager.NameNotFoundException | SecurityException e) {
             return false;
         }
     }
 
-    /** 1.2 秒冷却 + 每分钟上限，限制被其他应用滥用时的消耗。 */
-    private boolean allowByRateLimit(Context app) {
-        SharedPreferences prefs = Prefs.get(app);
-        long now = System.currentTimeMillis();
-
-        long last = prefs.getLong(KEY_LAST, 0L);
-        if (now - last < MIN_INTERVAL_MS) {
+    static boolean allowByRateLimit(SharedPreferences prefs, long now) {
+        long last;
+        long windowStart;
+        int count;
+        try {
+            last = prefs.getLong(KEY_LAST, 0L);
+            windowStart = prefs.getLong(KEY_WINDOW_START, 0L);
+            count = prefs.getInt(KEY_WINDOW_COUNT, 0);
+        } catch (ClassCastException damagedCounters) {
+            // Reject this trigger and start a full, limited window. The next
+            // window recovers without resetting unrelated user settings.
+            prefs.edit().putLong(KEY_LAST, now).putLong(KEY_WINDOW_START, now)
+                    .putInt(KEY_WINDOW_COUNT, MAX_PER_WINDOW).apply();
+            return false;
+        }
+        if (last > 0 && now >= last && now - last < MIN_INTERVAL_MS) {
             return false;
         }
 
-        long windowStart = prefs.getLong(KEY_WINDOW_START, 0L);
-        int count = prefs.getInt(KEY_WINDOW_COUNT, 0);
-        if (now - windowStart > WINDOW_MS) {
+        if (windowStart <= 0 || now < last || now < windowStart || now - windowStart >= WINDOW_MS) {
             windowStart = now;
             count = 0;
         }

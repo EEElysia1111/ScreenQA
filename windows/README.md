@@ -12,12 +12,14 @@ Android 版 APK 不能直接在 Windows 上运行（它依赖 Android 的无障�
 
 > 仅用于学习、复习和自测。请勿用于考试、测评或其他需要独立完成的场合。
 
+> 本文区分历史发布包和当前工作树。当前源码在配置损坏、光标或显示器无法确认时停止截屏。显示明文密钥时触发会先遮住密钥并跳过当次操作，录制热键期间也会忽略触发。快捷方式只管理与当前程序、脚本和数据目录匹配的一项。
+
 ## 快速开始（用打包好的 exe）
 
 1. 把整个发布文件夹（`ScreenQA.exe` + `data\`）放到一个**可写**目录里（例如 U 盘根目录或 `D:\Tools\ScreenQA\`）。
    不要把 exe 单独放进 `C:\Program Files\`（那里不可写，配置和日志会存不下）。
 2. 双击 `ScreenQA.exe` → 弹出「ScreenQA — 设置」窗口：
-   - 首次使用：填 API Key（或直接把带 Key 的 `data\config.json` 一起拷走），点「测试连接」；
+   - 首次使用时先确认所选接口可信，再填写密钥并测试连接。仅需验证截屏时可以不填密钥，使用“本地自检”。
    - 在「触发与显示」里设置全局热键（默认 `Ctrl+Alt+Q`，可点「录制」或直接输入，如 `ctrl+alt+j`）；
    - 屏幕里有多道题或干扰文字时：在「触发与显示 → 截屏范围」选「自定义框选区域」，点「录制选区…」，
      屏幕变暗后按住左键拖出题目所在区域，松开即保存生效（`Esc` 或右键取消）；
@@ -27,12 +29,11 @@ Android 版 APK 不能直接在 Windows 上运行（它依赖 Android 的无障�
 3. 关闭设置窗口（×）后程序仍在后台常驻；把题目显示在屏幕上，按热键，屏幕顶部出胶囊。
 4. 再次双击 `ScreenQA.exe`（或再次运行）会重新打开设置窗口（不会启动第二个实例）。
 
-> 本机（开发机）上 `Ctrl+Alt+Q` 被其他软件占用，所以 `data\config.json` 里配的是 `Ctrl+Alt+J`。
-> 到你自己的电脑上可以在设置里改回 `Ctrl+Alt+Q`，或任何不冲突的组合。
+> 默认热键为 `Ctrl+Alt+Q`。如有冲突，请在设置里选用其他组合。
 
 ## 功能
 
-- **便携**：`ScreenQA.exe`（单文件，约 18 MB）+ `data\`（`config.json`、`kb\`、`screenqa-win.log`）。
+- **便携**：`ScreenQA.exe`（单文件，约 18 MB）+ `data\`（`config.json`、`credentials\`、`kb\`、`screenqa-win.log`）。
   拷走即用，不写注册表、不需要安装 Python。
 - **设置窗口**（仿手机版深色风格）：
   - API 接口：API Key（可显示/隐藏）、API 地址、视觉模型、联网搜索开关、测试连接；
@@ -58,19 +59,27 @@ Android 版 APK 不能直接在 Windows 上运行（它依赖 Android 的无障�
 ```text
 ScreenQA.exe            主程序（单文件，无控制台窗口）
 data\
-  config.json           配置（含 API Key 明文，勿外传）
+  config.json           配置及加密记录编号
+  credentials\          当前用户 DPAPI 密文（有本地密钥时创建）
   kb\                   本地知识库（.txt / .md；没有文件时为空库）
   screenqa-win.log      运行日志
 ```
 
 从源码运行时的默认数据目录是 `windows\data\`，可用 `--data-dir` 或环境变量 `SCREENQA_DATA_DIR` 指定；
-旧版 `%USERPROFILE%\.screenqa\config.json` 会在首次启动时自动迁移到数据目录。
+首次使用默认数据目录时，程序会尝试复制旧版 `%USERPROFILE%\.screenqa\config.json` 和题库，保留旧文件。旧配置损坏时会停用截屏，避免把原有选区扩大到整屏。独立数据目录不会导入其他目录的资料。
+
+### 升级与密钥恢复
+
+1. 退出旧程序，备份配置和题库。给测试版使用单独的 `--data-dir`。新旧版本不要共用同一数据目录。
+2. 读取所选目录的旧配置时，程序会尝试用当前 Windows 用户的 DPAPI 加密已有密钥。校验回读后再替换 `config.json` 中的旧密钥字段。已备份的文件和 `%USERPROFILE%\.screenqa` 中的旧文件可能依然有明文，请妥善保管。
+3. 配置中只保存记录编号。换账户、换电脑、密文丢失或直接编辑了 API 地址都可能导致无法读取。请先核对原目录和地址，退出程序后重开。仍失败时请在设置中核对接收方，并重新输入密钥保存。无法读取时，空表单不会覆盖原配置。此时可使用不联网的本地自检。
+4. 密钥可读时清空并保存可停止使用本地密钥。环境变量 `DEEPSEEK_API_KEY` 只用于本次运行，若要切换接口或清空，请先取消环境覆盖并重启。程序检测到设置窗口打开后配置已被外部修改时会停止写入，请先核对修改再重启。
 
 ## 配置字段（`data\config.json`）
 
 ```json
 {
-  "api_key": "sk-你的Key",
+  "api_key": "",
   "base_url": "https://api.deepseek.com",
   "model": "deepseek-flash",
   "hotkey": "ctrl+alt+q",
@@ -89,10 +98,11 @@ data\
 
 | 字段 | 说明 |
 | --- | --- |
-| `api_key` | DeepSeek API Key（也可用环境变量 `DEEPSEEK_API_KEY` 覆盖） |
-| `base_url` | API 地址，默认 `https://api.deepseek.com` |
+| `api_key` | 无本地密钥时为空字符串。旧非空值用于迁移，日常通过设置窗口输入 |
+| `credential_id` | 保存密钥后替代 `api_key` 的自动生成编号。请勿手动填写或复制其他目录中的编号 |
+| `base_url` | 使用 HTTPS，默认 `https://api.deepseek.com`。本机回环可使用 HTTP。拒绝重定向、账户信息、查询或片段 |
 | `model` | 视觉模型，默认 `deepseek-flash`（`deepseek-v4-pro` 不支持图片输入，不要填） |
-| `hotkey` | 全局热键，如 `ctrl+alt+q`、`ctrl+alt+j`、`alt+q`、`ctrl+shift+space`、`f9`；至少带一个修饰键（ctrl/alt/shift/win） |
+| `hotkey` | 全局热键，如 `ctrl+alt+q`、`ctrl+alt+j`、`alt+q`、`ctrl+shift+space`、`ctrl+f9`。至少带一个修饰键（ctrl/alt/shift/win） |
 | `monitor` | `cursor` = 光标所在显示器（默认）；`primary` = 主显示器；`all` = 全部显示器拼成一张 |
 | `capture_mode` | `monitor` = 按上面的「监控屏幕」抓整屏（默认）；`region` = 只抓 `capture_region` 框选的那一块 |
 | `capture_region` | 自定义选区 `[x, y, 宽, 高]`（虚拟桌面物理像素；选「自定义框选区域」后由「录制选区…」写入，`null` 表示未设置） |
@@ -139,7 +149,7 @@ data\
 
 ## 本地知识库格式
 
-把 `.txt` / `.md` 文件放进 `data\kb\`（或用设置窗口「导入文件…」，支持中文文件名），点「刷新」即生效。
+把 `.txt`、`.md` 或 `.text` 文件放进 `data\kb\`，或用设置窗口「导入文件…」，点「刷新」即生效。单个文件最多 2,000,000 字节，支持中文文件名。
 
 **题库（一问一答）**，每行一条，支持以下分隔写法：
 
@@ -153,11 +163,11 @@ data\
 ```
 
 也支持两行一组：`Q: 题目` 下一行 `A: 答案`。
-题目归一化后长度不足 5 字不参与匹配；相似度 ≥ 0.72 视为命中，命中后**直接返回答案**（视觉读题仍消耗 token），
-并在答案后标注「（来自本地题库）」。
+单行格式的分隔符前应有至少 6 个字符，两行格式可用 5 字题干。题目归一化后长度不足 5 字不参与匹配。相似度 ≥ 0.72 视为命中，命中后**直接返回答案**（视觉读题仍消耗 token），
+并在答案后标注「（来自本地题库）」。直接匹配还会核对题干中的数字算式，避免把加减法或不同的括号分组当成同一题。
 
-**资料（参考片段）**：其它文本按约 500 字、重叠 80 字切段；题目归一化后与片段做 bigram 覆盖度计算，
-覆盖度 ≥ 0.40（片段包含完整题目时按 0.99 计）才作为参考，最多取 4 段 / 2500 字。
+**资料（参考片段）**：所有文本按文件单独切段，每段约 500 字，重叠 80 字；题目归一化后与片段做 bigram 覆盖度计算，
+覆盖度 ≥ 0.40（至少 6 字的归一化题目完整命中有额外加分）才作为参考，最多取 4 段 / 2500 字。
 命中资料时把「本地资料摘录」随截图一起发给视觉模型，并**不再启用联网搜索**；资料不相关时模型会忽略它。
 
 ## 从源码运行 / 重新打包
@@ -177,13 +187,13 @@ pythonw windows\screenqa_win.py
 python -m unittest discover -s windows\tests -v
 
 # 重新打包成单文件 exe（默认输出 dist\windows\ScreenQA.exe）
-powershell -ExecutionPolicy Bypass -File windows\build-exe.ps1
+.\windows\build-exe.ps1
 
-# 直接打到发布目录（本机示例）
-powershell -ExecutionPolicy Bypass -File windows\build-exe.ps1 -OutDir ..\..\release\windows
+# 在独立目录验证，避免覆盖正在使用的程序
+.\windows\build-exe.ps1 -OutDir .\dist\verification -NoUpx
 
 # 可选：onedir（启动快 ~4 倍，但输出 40+ MB / 近千文件）
-powershell -ExecutionPolicy Bypass -File windows\build-exe.ps1 -Onedir
+.\windows\build-exe.ps1 -Onedir
 ```
 
 打包要点（`build-exe.ps1` 已处理）：`--onefile --windowed`；排除 `numpy`（Pillow 只在类型检查引用它，省约 11 MB）；
@@ -196,8 +206,8 @@ powershell -ExecutionPolicy Bypass -File windows\build-exe.ps1 -Onedir
 如果从源码运行，可用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\install-autostart.ps1
-powershell -ExecutionPolicy Bypass -File windows\install-autostart.ps1 -Remove
+.\windows\install-autostart.ps1
+.\windows\install-autostart.ps1 -Remove
 ```
 
 `ScreenQA-Windows.vbs` 是源码模式的无窗口启动器。打包版不需要它们。
@@ -213,21 +223,28 @@ ScreenQA.exe --version                # 打印版本号（windowed exe 无控制
 python windows\screenqa_win.py --test-image 题目.png   # 对一张图片跑一次识别并打印答案（不弹窗）
 ```
 
+## 当前源码的配置保护
+
+- 配置保存使用同目录临时文件和原子替换。原文件无法解析时拒绝覆盖。请先备份原配置，修正后再重新打开。
+- 临时设置来自命令行或环境变量。保存其他选项时，未编辑的临时值不会写入便携配置。显式指定独立数据目录时不会自动导入旧版用户目录。
+- 同名启动项若不属于当前程序或数据目录会被保留。保存配置失败时尝试恢复之前的开机启动状态，并在恢复失败时提示核对。
+- 运行自动化测试和覆盖率的方法见 [测试说明](../docs/TESTING.md)。
+
 ## 隐私
 
-- 按热键后，**当前显示器（或你框选区域）的截图**会被发送到你在配置里填写的 DeepSeek API 地址（默认 `api.deepseek.com`），仅用于读题作答。
-  使用自定义选区时只发送框选的那一块。
+- 正常识别时，**所选显示器或框选区域的截图**会被发送到你在配置里填写的 DeepSeek API 地址（默认 `api.deepseek.com`），仅用于读题作答。
+  使用自定义选区时只发送框选区域。录制选区的预览会在本地读取整个虚拟桌面。本地自检不上传。命令行图片测试会发送指定图片。
 - 截图只在内存中处理。v1.0.2 的运行日志记录热键、截屏范围、耗时、token 用量和匹配摘要，移除了题目和答案片段。旧日志可能仍含题目和答案，请勿直接分享。
-- API Key 明文存放在 `data\config.json`，**不要把 `data\config.json` 或含 Key 的整个文件夹提交到仓库/发给别人**。
+- 新版仅对本地密钥做独立加密。题库、配置中的其他信息、日志和旧配置仍需保护。不要把 `data` 目录、备份或临时密钥提交到仓库或发给别人。
 - 题库匹配在本机执行。启用知识库且有内容时，程序先发送截图给视觉接口读题。匹配到参考资料时，相关摘录会随截图发送给模型。关闭联网搜索只关闭搜索工具，识别仍需调用 API。
 - 没有统计、埋点或广告。
 
 ## 已知限制
 
-- 整屏模式只截取**光标所在的那块显示器**；多显示器时把光标移到题目所在屏幕再按热键（或把 `monitor` 设为 `primary` / `all`），
+- 整屏模式默认截取**光标所在的那块显示器**；多显示器时把光标移到题目所在屏幕再按热键（或把 `monitor` 设为 `primary` / `all`），
   或改用「自定义框选区域」只框题目。
 - 发给模型的是整屏画面，屏幕上杂项太多（聊天记录、代码、广告）时准确率会下降，尽量让题目区域干净、清晰；或点「录制选区…」只框题目那一块。
-- 自定义选区按虚拟桌面物理像素保存；换显示器布局/分辨率/电脑后坐标可能失效，需要重新录制（失效时按整屏思路重新框选即可）。
+- 自定义选区按虚拟桌面物理像素保存；换显示器布局/分辨率/电脑后坐标可能失效，需要重新录制（失效时停止截屏，不会扩大范围）。
 - 纯视觉读图，没有 OCR 预处理；小字、复杂公式、被遮挡/模糊的题目可能读错或漏读。
 - 知识库检索是 bigram 覆盖度 + 问答匹配（与 Android 版一致），不是向量检索；同义改写/大幅换行的题可能匹配不到，可把题补进题库。
 - 仅支持允许截屏和窗口显示的普通桌面。受保护的窗口可能返回空白或从截图中消失。软件不会尝试绕过锁屏、截屏保护或输入限制。
@@ -241,8 +258,10 @@ python windows\screenqa_win.py --test-image 题目.png   # 对一张图片跑一
 | --- | --- |
 | `screenqa_win.py` | 桌面版主程序（单文件：热键、截屏、视觉/联网 API、知识库、tkinter 设置窗与悬浮胶囊/卡片） |
 | `knowledge.py` | 本地知识库模块（纯标准库；题库解析、资料分块、覆盖度检索；与 Android `LocalKnowledge.java` 行为对齐） |
-| `tests/test_knowledge.py` | 知识库单元测试（69 个用例，`python -m unittest discover -s windows\tests`） |
-| `tests/test_windows.py` | Windows 热键、截图、取消、日志和窗口刷新测试，使用模拟输入与合成图片 |
+| `tests/test_knowledge.py` | 题库解析、匹配、资料检索、文件更新、容量与并发 |
+| tests/test_windows.py、test_desktop_runtime.py | 热键、显示器、实例通知、启动项、命令行和异常退出 |
+| tests/test_pipeline.py、test_transport.py | 模型请求、题库分流、取消、重试、错误与回环服务器 |
+| tests/test_storage.py、test_ui.py | 配置与文件边界、隐藏的 Tk 窗口、选区和任务队列 |
 | `build-exe.ps1` | PyInstaller 打包脚本（输出单文件 exe；`-OutDir` 指定目录；`-Onedir` 可选） |
 | `version_info.txt` | exe 版本资源（发版时与 `screenqa_win.py` 的 `APP_VERSION` 同步改） |
 | `assets/screenqa.ico` | 应用图标（exe 图标 + 窗口图标） |

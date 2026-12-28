@@ -1,5 +1,7 @@
 package com.dsh.screenqa;
 
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -10,15 +12,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.util.Locale;
 import java.nio.charset.StandardCharsets;
 
 public final class DeepSeekClient {
 
     private static final String TAG = "ScreenQA";
     private static final int DEFAULT_MAX_TOKENS = 2048;
-    private static final String VISION_PROMPT_PREFIX =
-            "题目文本（OCR 识别结果，可能有错字或遗漏，仅供参照；请以图片为准）：\n";
+    static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static ConnectionFactory connectionFactory = url -> (HttpURLConnection) url.openConnection();
 
     /**
      * System prompt v4 (tuned on the accuracy eval set):
@@ -63,6 +68,15 @@ public final class DeepSeekClient {
         void onSuccess(String answer);
 
         void onError(String message);
+
+        /** Terminal failures (e.g. authorization) must not trigger another upload. */
+        default void onRejected(String message) {
+            onError(message);
+        }
+
+        default boolean isActive() {
+            return true;
+        }
     }
 
     private DeepSeekClient() {
@@ -85,7 +99,8 @@ public final class DeepSeekClient {
                            final int maxTokens,
                            final Callback callback) {
         new Thread(() -> request(apiKey, baseUrl, model, questionText, null, webSearch,
-                maxTokens, callback), "deepseek-request").start();
+                maxTokens, onMainThread(callback), connectionFactory),
+                "deepseek-request").start();
     }
 
     /**
@@ -100,156 +115,186 @@ public final class DeepSeekClient {
                                  final String imageBase64Jpeg,
                                  final Callback callback) {
         new Thread(() -> request(apiKey, baseUrl, model, questionText, imageBase64Jpeg, false,
-                DEFAULT_MAX_TOKENS, callback), "deepseek-vision").start();
+                DEFAULT_MAX_TOKENS, onMainThread(callback), connectionFactory),
+                "deepseek-vision").start();
     }
 
-    private static void request(final String apiKey,
-                                final String baseUrl,
-                                final String model,
-                                final String questionText,
-                                final String imageBase64Jpeg,
-                                final boolean webSearch,
-                                final int maxTokens,
-                                final Callback callback) {
-        HttpURLConnection connection = null;
-        long startMs = System.currentTimeMillis();
+    interface ConnectionFactory {
+        HttpURLConnection open(URL url) throws IOException;
+    }
+
+    static URL completionUrl(String baseUrl) throws Exception {
+        String base = baseUrl == null ? "" : baseUrl.trim();
+        if (base.isEmpty()) {
+            base = "https://api.deepseek.com";
+        }
+        URI uri = new URI(base);
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || uri.getPort() == 0 || uri.getPort() > 65535) {
+            throw new IllegalArgumentException("Invalid API endpoint");
+        }
+        base = base.replaceAll("/+$", "");
+        String suffix = "/chat/completions";
+        return new URL(base.endsWith(suffix) ? base : base + suffix);
+    }
+
+    static boolean validEndpoint(String baseUrl) {
         try {
-            String base = baseUrl == null ? "https://api.deepseek.com" : baseUrl.trim();
-            while (base.endsWith("/")) {
-                base = base.substring(0, base.length() - 1);
+            completionUrl(baseUrl);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Re-check at UI dispatch time. A new capture or a close can run after the
+    // network thread has queued a callback but before the main thread sees it.
+    static Callback onMainThread(Callback callback) {
+        return new Callback() {
+            @Override public boolean isActive() { return callback.isActive(); }
+            @Override public void onSuccess(String value) {
+                MAIN.post(() -> { if (isActive()) callback.onSuccess(value); });
             }
-            URL url = new URL(base + "/chat/completions");
-            boolean withTools = webSearch;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                if (attempt > 0) {
-                    withTools = false;
-                }
-                Log.i(TAG, "deepseek request start model=" + model + " url=" + url
-                        + (imageBase64Jpeg != null ? " vision=1 imageChars=" + imageBase64Jpeg.length() : "")
-                        + " tools=" + withTools + " max_tokens=" + maxTokens
-                        + " questionChars=" + questionText.length());
-                connection = (HttpURLConnection) url.openConnection();
+            @Override public void onError(String message) {
+                MAIN.post(() -> { if (isActive()) callback.onError(message); });
+            }
+            @Override public void onRejected(String message) {
+                MAIN.post(() -> { if (isActive()) callback.onRejected(message); });
+            }
+        };
+    }
+
+    static void request(String apiKey, String baseUrl, String model, String questionText,
+                        String imageBase64Jpeg, boolean webSearch, int maxTokens,
+                        Callback callback, ConnectionFactory connections) {
+        if (!callback.isActive()) {
+            return;
+        }
+        if (apiKey == null || apiKey.trim().isEmpty()) {
+            callback.onRejected("请先填写 API Key。");
+            return;
+        }
+        URL url;
+        try {
+            url = completionUrl(baseUrl);
+        } catch (Exception e) {
+            callback.onRejected("API 地址无效。请使用不含账户、查询参数或片段的 HTTPS 地址。");
+            return;
+        }
+
+        for (int attempt = 0; attempt < 2 && callback.isActive(); attempt++) {
+            boolean withTools = attempt == 0 && webSearch && imageBase64Jpeg == null;
+            HttpURLConnection connection = null;
+            try {
+                connection = connections.open(url);
+                connection.setInstanceFollowRedirects(false);
                 connection.setRequestMethod("POST");
                 connection.setConnectTimeout(20000);
                 connection.setReadTimeout(90000);
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 connection.setRequestProperty("Authorization", "Bearer " + apiKey.trim());
-
-                JSONObject body = new JSONObject();
-                body.put("model", model);
-                if (!model.contains("reasoner")) {
-                    body.put("temperature", 0.0);
+                byte[] body = buildBody(model, questionText, imageBase64Jpeg, withTools, maxTokens)
+                        .toString().getBytes(StandardCharsets.UTF_8);
+                if (!callback.isActive()) {
+                    return;
                 }
-                body.put("max_tokens", maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS);
-                body.put("stream", false);
-                if (withTools) {
-                    body.put("tools", new JSONArray().put(new JSONObject().put("type", "deepseek_web_search")));
-                }
-
-                JSONArray messages = new JSONArray();
-                messages.put(new JSONObject().put("role", "system").put("content", SYSTEM_PROMPT));
-                JSONObject user = new JSONObject().put("role", "user");
-                if (imageBase64Jpeg == null) {
-                    user.put("content", questionText);
-                } else {
-                    JSONArray content = new JSONArray();
-                    content.put(new JSONObject().put("type", "text").put("text", questionText));
-                    content.put(new JSONObject().put("type", "image_url").put("image_url",
-                            new JSONObject()
-                                    .put("url", "data:image/jpeg;base64," + imageBase64Jpeg)
-                                    .put("detail", "high")));
-                    user.put("content", content);
-                }
-                messages.put(user);
-                body.put("messages", messages);
-
                 try (OutputStream os = connection.getOutputStream()) {
-                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    // Connecting may have blocked while the user closed the result.
+                    if (!callback.isActive()) {
+                        return;
+                    }
+                    os.write(body);
                 }
 
                 int code = connection.getResponseCode();
-                Log.i(TAG, "deepseek response code=" + code + " after "
-                        + (System.currentTimeMillis() - startMs) + "ms");
-                InputStream stream = (code >= 200 && code < 300)
-                        ? connection.getInputStream()
-                        : connection.getErrorStream();
-                String response = readAll(stream);
-
+                Log.i(TAG, "deepseek status=" + code + " tools=" + withTools
+                        + " vision=" + (imageBase64Jpeg != null));
+                if (!callback.isActive()) {
+                    return;
+                }
                 if (code < 200 || code >= 300) {
-                    Log.w(TAG, "deepseek HTTP error " + code + ": " + trim(response));
                     if (withTools && (code == 400 || code == 422)) {
-                        // e.g. deepseek-v4-pro rejects the web search tool; retry once without it.
-                        Log.w(TAG, "deepseek rejected web search tools (HTTP " + code + "), retrying without tools");
-                        connection.disconnect();
-                        connection = null;
                         continue;
                     }
-                    callback.onError("HTTP " + code + "\n" + trim(response));
+                    if (code == 400 || code == 404 || code == 422) {
+                        callback.onError("HTTP " + code + "，请检查模型和接口地址。");
+                    } else {
+                        callback.onRejected("HTTP " + code + "，请检查接口地址、账户和网络后重试。");
+                    }
                     return;
                 }
 
+                String response;
+                try (InputStream stream = connection.getInputStream()) {
+                    response = readAll(stream);
+                }
                 JSONObject json = new JSONObject(response);
                 JSONArray choices = json.optJSONArray("choices");
-                if (choices == null || choices.length() == 0) {
-                    callback.onError("API 返回中没有 choices：\n" + trim(response));
-                    return;
-                }
-                JSONObject choice = choices.getJSONObject(0);
-                String finishReason = choice.optString("finish_reason", "");
-                JSONObject usage = json.optJSONObject("usage");
-                if (usage != null) {
-                    JSONObject serverTools = usage.optJSONObject("server_tool_use");
-                    JSONObject completionDetails = usage.optJSONObject("completion_tokens_details");
-                    Log.i(TAG, "deepseek usage prompt=" + usage.optInt("prompt_tokens", 0)
-                            + " completion=" + usage.optInt("completion_tokens", 0)
-                            + " reasoning=" + (completionDetails == null ? 0 : completionDetails.optInt("reasoning_tokens", 0))
-                            + " search=" + (serverTools == null ? 0 : serverTools.optInt("tool_search", 0))
-                            + " finish=" + finishReason);
-                }
-                JSONObject message = choice.optJSONObject("message");
-                String content = message == null ? "" : message.optString("content", "");
-                if (content.trim().isEmpty()) {
-                    if ("length".equals(finishReason)) {
-                        callback.onError("回答被长度限制截断了，请再试一次。");
-                    } else {
-                        callback.onError("DeepSeek 返回了空内容");
-                    }
+                JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+                JSONObject message = choice == null ? null : choice.optJSONObject("message");
+                Object content = message == null ? null : message.opt("content");
+                if (!json.isNull("error") || choice == null) {
+                    callback.onRejected("API 响应缺少有效答案，请检查接口设置。");
+                } else if ("length".equals(choice.optString("finish_reason"))) {
+                    callback.onError("回答被长度限制截断了，请再试一次。");
+                } else if (!(content instanceof String) || ((String) content).trim().isEmpty()) {
+                    callback.onError("接口返回了空内容或不支持的内容格式。");
                 } else {
-                    Log.i(TAG, "deepseek answer chars=" + content.length() + " after "
-                            + (System.currentTimeMillis() - startMs) + "ms");
-                    callback.onSuccess(content.trim());
+                    callback.onSuccess(((String) content).trim());
                 }
                 return;
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "deepseek failed after " + (System.currentTimeMillis() - startMs)
-                    + "ms: " + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
-            callback.onError(e.getClass().getSimpleName() + ": " + e.getMessage());
-        } finally {
-            if (connection != null) {
-                connection.disconnect();
+            } catch (Exception e) {
+                Log.w(TAG, "deepseek request failed: " + e.getClass().getSimpleName());
+                callback.onRejected("请求失败，请检查网络、接口地址和响应格式。");
+                return;
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                }
             }
         }
     }
 
-    private static String readAll(InputStream stream) throws IOException {
-        if (stream == null) {
-            return "";
+    private static JSONObject buildBody(String model, String text, String image, boolean withTools,
+                                        int maxTokens) throws org.json.JSONException {
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        if (!model.toLowerCase(Locale.ROOT).contains("reasoner")) {
+            body.put("temperature", 0.0);
         }
+        body.put("max_tokens", maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS);
+        body.put("stream", false);
+        if (withTools) {
+            body.put("tools", new JSONArray().put(new JSONObject().put("type", "deepseek_web_search")));
+        }
+
+        JSONArray messages = new JSONArray();
+        messages.put(new JSONObject().put("role", "system").put("content", SYSTEM_PROMPT));
+        JSONObject user = new JSONObject().put("role", "user");
+        if (image == null) {
+            user.put("content", text);
+        } else {
+            JSONArray content = new JSONArray();
+            content.put(new JSONObject().put("type", "text").put("text", text));
+            content.put(new JSONObject().put("type", "image_url").put("image_url",
+                    new JSONObject().put("url", "data:image/jpeg;base64," + image).put("detail", "high")));
+            user.put("content", content);
+        }
+        return body.put("messages", messages.put(user));
+    }
+
+    private static String readAll(InputStream stream) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         int read;
         while ((read = stream.read(buffer)) != -1) {
+            if (out.size() + read > MAX_RESPONSE_BYTES) {
+                throw new IOException("Response too large");
+            }
             out.write(buffer, 0, read);
         }
         return out.toString("UTF-8");
-    }
-
-    private static String trim(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.length() > 1200 ? text.substring(0, 1200) + "…" : text;
     }
 }

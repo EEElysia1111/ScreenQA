@@ -22,13 +22,16 @@
 - DeepSeek API 本身的安全问题（请联系 DeepSeek）
 - 社会工程或用户主动泄露 Key
 
-## 已知限制
+## 当前工作树的边界
 
-- `com.dsh.screenqa.CAPTURE` 是一个导出广播，用于让 TapTap 补丁触发识题。
-  - **Android 14 及以上**：1.0.1 起尝试只接受来自 `com.kieronquinn.app.taptap`（或 `com.android.shell`）的发送方，并限制 1.2 秒冷却、每分钟最多 8 次。
-  - **Android 17 及以上（1.0.4 起）**：系统默认隐藏广播发送方身份（发送方未用 `BroadcastOptions.setShareIdentityEnabled(true)` 共享时，`getSentFromPackage()` 为 `null`、`getSentFromUid()` 为 `-1`）。TapTap 补丁版未 opt-in，实测拿不到身份，因此接收方拿不到身份时放行，改由 1.2 秒冷却、每分钟 8 次限流和 `CapturePipeline` 的“同一时刻只跑一次”兜底；拿得到身份时仍按白名单校验。ADB 的 `am broadcast` 也因此可以触发。
-  - **Android 11–13**：系统没有提供广播发送方身份，任何应用都可以触发。请勿在装有不可信应用的设备上开启无障碍。
-- `SettingsActivity` 从 1.0.1 起不再导出，只能从应用内部打开。
+- 应用图标只进入设置。设置页未导出。控制中心磁贴和无障碍服务分别受系统绑定权限保护。
+- `CaptureReceiver` 的 `android:permission` 要求发送者持有 `com.dsh.screenqa.permission.CAPTURE`。系统按 [签名级权限](https://developer.android.com/guide/topics/manifest/permission-element) 和 [接收器声明](https://developer.android.com/guide/topics/manifest/receiver-element) 执行校验。配套应用发送前也检查签名和权限。调试版没有 shell 例外。
+- Android 14 及以上，配套补丁用 [BroadcastOptions.setShareIdentityEnabled](https://developer.android.com/reference/android/app/BroadcastOptions#setShareIdentityEnabled(boolean)) 请求共享身份。接收端核对已安装 TapTap 的 UID 和系统提供的包名。单独的包名不能通过校验。
+- 未提供身份的请求默认拒绝。Android 11–13 需要明确开启同签名兼容，此时其他持有该签名级权限的应用也可能触发。请保护签名私钥，不要共用公开测试证书。若无法使用同一可信签名，请保留已有数据，使用磁贴。冷却 1.2 秒和每 60 秒最多 8 次用于减少重复操作。
+- Android 只处理可识别的当前应用，发现密码节点、活动窗口变化或截图前检测到其他应用窗口时停止对应操作。窗口树无法识别所有隐私内容。
+- 密钥密文与记录编号和接口地址绑定。Windows 使用当前用户的 DPAPI，Android 使用 Keystore 生成的独立 AES 密钥，不要求设备具备硬件密钥库。请保护原设备和旧备份。接口请求禁止重定向，响应上限为 2 MiB。收到鉴权错误或超时后不自动重复上传。
+- 本地加密不验证接口运营者的身份。首次迁移前请先核实旧地址，之后改地址请在设置中明确保存。无法解密时保留原记录并暂停使用该凭据。备份还原和清理的限制见 [隐私说明](PRIVACY.md)。
+- 详细数据流见 [隐私说明](PRIVACY.md)。旧发布版并不自动具备上述保护。
 
 ## 发布校验
 
@@ -38,7 +41,7 @@
 
 - 官方构建使用维护者持有的 release keystore。
 - 仓库不包含任何 keystore、密码或 API Key。
-- 如果签名发生变化，请视为不同应用，先卸载旧版再安装。
+- 发现签名不一致时请停止覆盖安装并联系维护者。卸载可能清除现有数据。
 
 ## 免责声明
 

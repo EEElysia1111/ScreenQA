@@ -14,7 +14,7 @@ ScreenQA for Windows —— 便携桌面版快捷识题助手。
     | / ｜ / => / -> / 答案：），命中直接返回；普通资料自动切段，按相关度作为
     参考交给模型作答（不联网搜索）。
   * 便携：exe（或脚本）旁边的 data/ 放配置、知识库、日志，整个文件夹拷到 U 盘
-    即可随时使用；配置里保存 API Key，请妥善保管 U 盘 / 文件夹。
+    即可携带；密钥由 Windows 当前用户加密保护，换账户或电脑后需要重新输入。
 
 依赖：Python 3.10+、Pillow、tkinter（官方安装包自带）。（打包成 exe 后用户无需 Python。）
 运行（源码）：  pythonw screenqa_win.py
@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -36,10 +37,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+import credentials
 from ctypes import wintypes as wt
 from pathlib import Path
 
@@ -62,9 +67,11 @@ except Exception as exc:  # pragma: no cover
     raise
 
 try:
-    from knowledge import KnowledgeBase
+    from knowledge import KnowledgeBase, MAX_FILE_BYTES, TEXT_EXTENSIONS
 except Exception:  # pragma: no cover - 知识库模块缺失时降级
     KnowledgeBase = None
+    MAX_FILE_BYTES = 2_000_000
+    TEXT_EXTENSIONS = (".txt", ".md", ".text")
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +86,7 @@ DATA_DIR: Path = Path.cwd() / "data"
 CONFIG_PATH: Path = DATA_DIR / "config.json"
 LOG_PATH: Path = DATA_DIR / "screenqa-win.log"
 KB_DIR: Path = DATA_DIR / "kb"
+_command_hotkey = ""
 
 DEFAULT_CONFIG = {
     "api_key": "",
@@ -100,7 +108,8 @@ DEFAULT_CONFIG = {
 
 def normalize_region(value):
     """把 [x, y, w, h] 规整为 4 个 int；无效时返回 None。"""
-    if not isinstance(value, (list, tuple)) or len(value) != 4:
+    if (not isinstance(value, (list, tuple)) or len(value) != 4
+            or any(isinstance(v, bool) for v in value)):
         return None
     try:
         x, y, w, h = (int(round(float(v))) for v in value)
@@ -198,31 +207,42 @@ def log(message: str) -> None:
 
 
 def log_exc(where: str) -> None:
-    import traceback
-
-    log("ERROR in %s:\n%s" % (where, traceback.format_exc().rstrip()))
+    # Exception messages and tracebacks can include headers, paths and API bodies.
+    log("ERROR in %s: %s" % (where, type(sys.exc_info()[1]).__name__))
 
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 
+def _flag(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return value is True or value == 1
+
+
 def normalize_config(cfg: dict) -> dict:
     out = dict(DEFAULT_CONFIG)
     out.update(cfg or {})
     out["api_key"] = str(out.get("api_key") or "").strip()
-    out["base_url"] = str(out.get("base_url") or DEFAULT_CONFIG["base_url"]).strip().rstrip("/")
-    out["model"] = str(out.get("model") or DEFAULT_CONFIG["model"]).strip()
-    out["hotkey"] = str(out.get("hotkey") or DEFAULT_CONFIG["hotkey"]).strip().lower()
+    for key in ("base_url", "model", "hotkey"):
+        out[key] = str(out.get(key) or "").strip() or DEFAULT_CONFIG[key]
+    out["base_url"] = out["base_url"].rstrip("/") or out["base_url"]
+    out["hotkey"] = out["hotkey"].lower()
+    if cfg and "capture_mode" not in cfg and cfg.get("capture_region") is not None:
+        out["capture_mode"] = "region"
+    mode = str(out.get("capture_mode")).strip().lower()
+    if mode not in ("monitor", "region"):
+        mode, out["capture_region"] = "region", None
     if out.get("monitor") not in ("cursor", "primary", "all"):
+        if mode == "monitor":
+            mode, out["capture_region"] = "region", None
         out["monitor"] = "cursor"
-    if out.get("capture_mode") not in ("monitor", "region"):
-        out["capture_mode"] = "monitor"
+    out["capture_mode"] = mode
     # 选区损坏时保留 region，避免擅自扩大用户授权的截屏范围。
     out["capture_region"] = normalize_region(out.get("capture_region"))
-    out["web_search"] = bool(out.get("web_search", True))
-    out["kb_enabled"] = bool(out.get("kb_enabled", True))
-    out["autostart"] = bool(out.get("autostart", False))
+    for key in ("web_search", "kb_enabled", "autostart"):
+        out[key] = _flag(out[key])
     ranges = (
         ("max_width", 1600, 800, 2560),
         ("card_width", 820, 400, 1600),
@@ -244,7 +264,7 @@ def normalize_config(cfg: dict) -> dict:
 
 def _migrate_legacy_config() -> None:
     """首次运行：把旧的 %USERPROFILE%\\.screenqa\\config.json（及 kb 目录）迁移到便携目录。"""
-    if CONFIG_PATH.exists():
+    if CONFIG_PATH.exists() or DATA_DIR != _script_dir() / "data":
         return
     legacy = LEGACY_DIR / "config.json"
     if not legacy.exists():
@@ -253,58 +273,195 @@ def _migrate_legacy_config() -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         raw = json.loads(legacy.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
-            return
+            raise ValueError("invalid legacy config")
         merged = normalize_config(raw)
-        save_config(merged)
-        log("migrated config from %s" % legacy)
+        merged["api_key"] = _stored_key(raw, LEGACY_DIR)
+        save_config(merged, preserve_overrides=False)
+        log("migrated legacy config")
+    except (OSError, UserError, credentials.CredentialError, ValueError, RecursionError) as exc:
+        # An unreadable legacy selection is not permission to grab a full monitor.
+        raise UserError("旧配置无法迁移，已停止截屏。请检查旧文件或手动保存新配置。") from exc
+    try:
         old_kb = LEGACY_DIR / "kb"
         if old_kb.is_dir():
             KB_DIR.mkdir(parents=True, exist_ok=True)
             for f in old_kb.iterdir():
-                if f.is_file() and f.suffix.lower() in (".txt", ".md", ".text"):
+                if not f.is_symlink() and f.is_file() and f.suffix.lower() in TEXT_EXTENSIONS:
                     dest = KB_DIR / f.name
                     if not dest.exists():
                         shutil.copy2(f, dest)
     except Exception:
-        log_exc("migrate legacy config")
+        log_exc("migrate legacy knowledge")
+
+
+def _runtime_overrides() -> dict:
+    values = {
+        "api_key": os.environ.get("DEEPSEEK_API_KEY", "").strip(),
+        "hotkey": (_command_hotkey or os.environ.get("SCREENQA_HOTKEY", "")).strip().lower(),
+        "model": os.environ.get("SCREENQA_MODEL", "").strip(),
+    }
+    return {key: value for key, value in values.items() if value}
+
+
+def _read_saved_config() -> dict:
+    try:
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError()
+        return raw
+    except (ValueError, RecursionError) as exc:
+        raise UserError("config.json 格式错误，已停止截屏。请保留原文件并修正或更名后重启。") from exc
+
+
+class _LoadedConfig(dict):
+    """Keep the on-disk revision out of the settings and any outgoing requests."""
+
+    def __init__(self, values, revision):
+        super().__init__(values)
+        self.revision = revision
+
+
+def _revision(raw):
+    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("ascii")).digest()
+
+
+def _stored_key(raw, root):
+    if "credential_id" in raw or raw.get("api_key"):
+        endpoint = raw.get("base_url", DEFAULT_CONFIG["base_url"])
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise credentials.CredentialError("API 地址已损坏，请核对地址后重新输入密钥。")
+        try:
+            completion_url(endpoint)
+        except UserError as exc:
+            raise credentials.CredentialError(str(exc)) from None
+    if "credential_id" in raw:
+        if raw.get("api_key"):
+            raise credentials.CredentialError("发现冲突的密钥配置，请保留原文件并重新输入密钥。")
+        return credentials.read(root, raw["credential_id"], normalize_config(raw)["base_url"])
+    if raw.get("api_key") is not None and not isinstance(raw["api_key"], str):
+        raise credentials.CredentialError("旧密钥格式不正确，请重新输入密钥。")
+    return (raw.get("api_key") or "").strip()
 
 
 def load_config() -> dict:
-    try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
-    _migrate_legacy_config()
+    revision = None
     cfg = dict(DEFAULT_CONFIG)
     try:
+        _migrate_legacy_config()
         if not CONFIG_PATH.exists():
             save_config(cfg)
-            log("config template created: %s" % CONFIG_PATH)
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        if isinstance(raw, dict):
-            cfg.update(raw)
-    except Exception as exc:
-        log("config load failed (%s), using defaults" % exc)
-    cfg = normalize_config(cfg)
-    env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if env_key:
-        cfg["api_key"] = env_key
-    env_hotkey = os.environ.get("SCREENQA_HOTKEY", "").strip()
-    if env_hotkey:
-        cfg["hotkey"] = env_hotkey
-    env_model = os.environ.get("SCREENQA_MODEL", "").strip()
-    if env_model:
-        cfg["model"] = env_model
-    return normalize_config(cfg)
+            log("config template created")
+        saved = _read_saved_config()
+        revision = _revision(saved)
+        cfg = normalize_config(saved)
+        cfg.pop("credential_id", None)
+        cfg.pop("_credential_error", None)
+        cfg.pop("_config_error", None)
+        try:
+            cfg["api_key"] = _stored_key(saved, DATA_DIR)
+            if saved.get("api_key"):
+                # Preserve every other legacy field, even unknown settings.
+                migrated = dict(saved)
+                _publish_config(saved, migrated, cfg["api_key"], cfg["base_url"])
+                revision = _revision(migrated)
+                log("migrated API credential")
+        except (OSError, UserError, credentials.CredentialError, ValueError):
+            # Do not silently use the plaintext or replace an unreadable record.
+            log_exc("credential unavailable")
+            cfg["api_key"] = ""
+            cfg["_credential_error"] = True
+    except (OSError, UserError):
+        log_exc("config load failed, capture disabled")
+        cfg.update(capture_mode="region", capture_region=None, _config_error=True)
+    overrides = _runtime_overrides()
+    if cfg.get("_credential_error") or cfg.get("_config_error"):
+        overrides.pop("api_key", None)
+    cfg.update(overrides)
+    return _LoadedConfig(normalize_config(cfg), revision)
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict, *, preserve_overrides=True, replace_unreadable=False,
+                expected_revision=None) -> bytes:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(normalize_config(cfg), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    tmp.replace(CONFIG_PATH)
+    try:
+        saved = _read_saved_config()
+    except FileNotFoundError:
+        saved = {}
+    if expected_revision is not None and _revision(saved) != expected_revision:
+        raise UserError("其他进程已修改配置。请退出程序后重新打开，避免覆盖新设置。")
+    disk = normalize_config(cfg)
+    disk.pop("credential_id", None)
+    disk.pop("_config_error", None)
+    failed = disk.pop("_credential_error", False)
+    prior = None
+    try:
+        try:
+            old_key = _stored_key(saved, DATA_DIR)
+            prior = saved.get("credential_id")
+        except credentials.CredentialError:
+            if not replace_unreadable:
+                raise
+            old_key = None
+        overrides = _runtime_overrides() if preserve_overrides else {}
+        key = disk["api_key"]
+        if (failed or old_key is None) and (
+                not replace_unreadable or not key or key == overrides.get("api_key")):
+            raise UserError("密钥无法读取，原配置已保留。请修复后重启或重新输入密钥。")
+        same_endpoint = normalize_config(saved)["base_url"] == disk["base_url"]
+        if key and key == overrides.get("api_key"):
+            if old_key is None or (old_key and not same_endpoint):
+                raise UserError("请先取消环境变量中的临时密钥，再更改本地密钥或 API 地址。")
+            key = old_key
+        for name in ("model", "hotkey"):
+            if disk[name] == overrides.get(name):
+                disk[name] = saved.get(name, DEFAULT_CONFIG[name])
+        reuse = prior if same_endpoint and key == old_key else None
+        if key:
+            completion_url(disk["base_url"])
+        _publish_config(saved, disk, key, disk["base_url"], reuse)
+    except credentials.CredentialError as exc:
+        raise UserError(str(exc)) from None
+    if prior and prior != reuse and not credentials.discard(DATA_DIR, prior):
+        log("retired credential cleanup failed")
+    return _revision(disk)
+
+
+def _publish_config(saved, disk, key, endpoint, reuse=None):
+    disk.pop("api_key", None)
+    disk.pop("credential_id", None)
+    created = None
+    if key:
+        if not reuse:
+            created = credentials.create(DATA_DIR, key, endpoint)
+        disk["credential_id"] = reuse or created
+    else:
+        disk["api_key"] = ""
+    try:
+        _write_config(saved, disk)
+    except Exception:
+        if created:
+            credentials.discard(DATA_DIR, created)
+        raise
+
+
+def _write_config(saved, disk):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=DATA_DIR,
+                                         prefix=".config-", suffix=".tmp", delete=False) as fh:
+            tmp = Path(fh.name)
+            json.dump(disk, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        current = _read_saved_config() if CONFIG_PATH.exists() else {}
+        if current != saved:
+            raise UserError("其他进程已修改配置，请重新打开设置。")
+        tmp.replace(CONFIG_PATH)
+        tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -325,24 +482,27 @@ def _autostart_lnk() -> Path:
 
 def autostart_target():
     """返回 (target_exe, arguments, working_dir)。"""
-    if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).resolve()
-        return str(exe), "--minimized", str(exe.parent)
     exe = Path(sys.executable).resolve()
+    args = "--minimized"
+    if DATA_DIR != _script_dir() / "data":
+        args += ' --data-dir "%s"' % DATA_DIR
+    if getattr(sys, "frozen", False):
+        return str(exe), args, str(exe.parent)
     pythonw = exe.with_name("pythonw.exe")
     if not pythonw.exists():
         pythonw = exe
-    return str(pythonw), '"%s" --minimized' % Path(__file__).resolve(), str(_script_dir())
+    return str(pythonw), '"%s" %s' % (Path(__file__).resolve(), args), str(_script_dir())
 
 
-def is_autostart_enabled() -> bool:
-    """快捷方式存在，且指向当前运行方式（源码 pythonw / 打包 exe）才算已开启。"""
+def _shortcut_matches(*, allow_legacy=False) -> bool:
+    """Only manage shortcuts for this specific program and data directory."""
     try:
         lnk = _autostart_lnk()
         if not lnk.exists():
             return False
-        target, _args, _workdir = autostart_target()
+        target, args, _workdir = autostart_target()
         ps = (
+            "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
             "$ws = New-Object -ComObject WScript.Shell; "
             "$sc = $ws.CreateShortcut(%s); "
             "Write-Output ($sc.TargetPath + '|' + $sc.Arguments)"
@@ -351,25 +511,33 @@ def is_autostart_enabled() -> bool:
         encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
         flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-EncodedCommand", encoded],
-            capture_output=True, text=True, timeout=20, creationflags=flags,
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, creationflags=flags,
         )
         out = (proc.stdout or "").strip()
         if proc.returncode != 0 or "|" not in out:
             return False
         actual_target, actual_args = out.split("|", 1)
-        same_target = actual_target.strip().lower() == target.lower()
-        has_minimized = "--minimized" in actual_args.lower()
-        return same_target and has_minimized
+        if actual_target.strip().casefold() != target.casefold():
+            return False
+        expected = {args.casefold()}
+        if allow_legacy and args.endswith(" --minimized"):
+            expected.add(args.removesuffix(" --minimized").casefold())
+        return actual_args.strip().casefold() in expected
     except Exception:
         return False
+
+
+def is_autostart_enabled() -> bool:
+    return _shortcut_matches()
 
 
 def set_autostart(enabled: bool):
     """创建/删除启动快捷方式。返回 (ok, message)。"""
     lnk = _autostart_lnk()
     try:
+        if lnk.is_symlink() or (lnk.exists() and not _shortcut_matches(allow_legacy=True)):
+            return False, "存在同名启动项，无法确认它属于当前程序和数据目录，已保留原快捷方式。"
         if not enabled:
             if lnk.exists():
                 lnk.unlink()
@@ -377,6 +545,7 @@ def set_autostart(enabled: bool):
         lnk.parent.mkdir(parents=True, exist_ok=True)
         target, args, workdir = autostart_target()
         ps = (
+            "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
             "$ws = New-Object -ComObject WScript.Shell; "
             "$sc = $ws.CreateShortcut(%s); "
             "$sc.TargetPath = %s; $sc.Arguments = %s; $sc.WorkingDirectory = %s; "
@@ -391,9 +560,8 @@ def set_autostart(enabled: bool):
         encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
         flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-EncodedCommand", encoded],
-            capture_output=True, text=True, timeout=30, creationflags=flags,
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", timeout=30, creationflags=flags,
         )
         if proc.returncode != 0 or not lnk.exists():
             detail = (proc.stderr or proc.stdout or "").strip()[:200]
@@ -427,6 +595,10 @@ def enable_dpi_awareness() -> None:
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wt.HMODULE
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CloseHandle.restype = wt.BOOL
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -476,6 +648,10 @@ user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
 user32.RegisterClassW.restype = wt.ATOM
+user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+user32.UnregisterClassW.restype = wt.BOOL
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyWindow.restype = wt.BOOL
 user32.CreateWindowExW.argtypes = [
     wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, ctypes.c_void_p,
@@ -522,8 +698,8 @@ def parse_hotkey(spec: str):
     """'ctrl+alt+q' -> (modifiers, vk)；不合法时抛 ValueError。"""
     mods = 0
     vk = None
-    parts = [p for p in re.split(r"\s*\+\s*", (spec or "").strip().lower()) if p]
-    if not parts:
+    parts = re.split(r"\s*\+\s*", (spec or "").strip().lower())
+    if not all(parts):
         raise ValueError("热键为空")
     for part in parts:
         if part in ("ctrl", "control"):
@@ -534,9 +710,11 @@ def parse_hotkey(spec: str):
             mods |= MOD_SHIFT
         elif part in ("win", "super", "meta"):
             mods |= MOD_WIN
+        elif vk is not None:
+            raise ValueError("热键只能包含一个主键")
         elif part in _VK_NAMES:
             vk = _VK_NAMES[part]
-        elif len(part) == 1 and part.isalnum():
+        elif len(part) == 1 and part.isascii() and part.isalnum():
             vk = ord(part.upper())
         elif re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", part):
             vk = 0x70 + int(part[1:]) - 1
@@ -581,6 +759,7 @@ class HotkeyListener(threading.Thread):
         self._on_error = on_error
         self.hwnd = None
         self._proc_ref = None
+        self._stopping = threading.Event()
 
     def reload(self, new_spec: str) -> None:
         """空字符串表示暂停。界面收到回执后才允许下一次切换。"""
@@ -590,8 +769,13 @@ class HotkeyListener(threading.Thread):
             self._on_error("热键服务不可用，请退出后重新启动 ScreenQA。")
 
     def run(self):  # noqa: D401
+        if self._stopping.is_set():
+            return
+        registered = False
         try:
             hinst = kernel32.GetModuleHandleW(None)
+            if not hinst:
+                raise ctypes.WinError(ctypes.get_last_error())
             wc = WNDCLASSW()
             wc.style = 0
             wc.lpfnWndProc = self._proc_ref = WNDPROC(self._wndproc)
@@ -603,18 +787,24 @@ class HotkeyListener(threading.Thread):
             wc.hbrBackground = None
             wc.lpszMenuName = None
             wc.lpszClassName = HOTKEY_CLASS
-            user32.RegisterClassW(ctypes.byref(wc))
+            registered = bool(user32.RegisterClassW(ctypes.byref(wc)))
+            if not registered:
+                raise ctypes.WinError(ctypes.get_last_error())
             hwnd = user32.CreateWindowExW(
                 0, HOTKEY_CLASS, "ScreenQA", 0, 0, 0, 0, 0, None, None, hinst, None
             )
             if not hwnd:
                 raise OSError("CreateWindowExW failed (err=%s)" % ctypes.get_last_error())
             self.hwnd = hwnd
+            if self._stopping.is_set():
+                return
             self._reload_now()
             msg = wt.MSG()
             while True:
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret <= 0:
+                if ret < 0:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if ret == 0:
                     break
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
@@ -624,8 +814,22 @@ class HotkeyListener(threading.Thread):
                 self._on_error("热键初始化失败：%s" % exc)
             except Exception:
                 pass
+        finally:
+            self._release_window()
+            if registered:
+                user32.UnregisterClassW(HOTKEY_CLASS, hinst)
+
+    def _release_window(self):
+        hwnd, self.hwnd = self.hwnd, None
+        spec, self.hotkey = self.hotkey, ""
+        if hwnd:
+            if spec:
+                user32.UnregisterHotKey(hwnd, self._hotkey_id)
+            user32.DestroyWindow(hwnd)
 
     def _reload_now(self) -> None:
+        if self._stopping.is_set():
+            return
         spec = self._pending_spec
         self._pending_spec = None
         if spec is None:
@@ -663,7 +867,7 @@ class HotkeyListener(threading.Thread):
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
-            if self.hotkey and wparam == self._hotkey_id:
+            if not self._stopping.is_set() and self.hotkey and wparam == self._hotkey_id:
                 try:
                     self._on_hotkey()
                 except Exception:
@@ -677,14 +881,14 @@ class HotkeyListener(threading.Thread):
                 self._on_error("切换热键失败，请退出后重新启动 ScreenQA。")
             return 0
         if msg == WM_CLOSE:
-            if self.hotkey:
-                user32.UnregisterHotKey(hwnd, self._hotkey_id)
-            user32.DestroyWindow(hwnd)
+            self._stopping.set()
+            self._release_window()
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def stop(self):
+        self._stopping.set()
         try:
             if self.hwnd:
                 user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
@@ -702,12 +906,12 @@ def signal_show() -> bool:
         kernel32.OpenEventW.restype = wt.HANDLE
         kernel32.SetEvent.argtypes = [wt.HANDLE]
         kernel32.SetEvent.restype = wt.BOOL
-        kernel32.CloseHandle.argtypes = [wt.HANDLE]
         handle = kernel32.OpenEventW(0x0002, False, SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
         if handle:
-            kernel32.SetEvent(handle)
-            kernel32.CloseHandle(handle)
-            return True
+            try:
+                return bool(kernel32.SetEvent(handle))
+            finally:
+                kernel32.CloseHandle(handle)
     except Exception:
         log_exc("signal_show")
     return False
@@ -722,14 +926,20 @@ def _show_event_loop(stop_event: threading.Event, on_show) -> None:
         handle = kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
         if not handle:
             return
-        while not stop_event.is_set():
-            ret = kernel32.WaitForSingleObject(handle, 500)
-            if ret == 0:
+        try:
+            while not stop_event.is_set():
+                ret = kernel32.WaitForSingleObject(handle, 500)
+                if ret == 258:  # WAIT_TIMEOUT
+                    continue
+                if ret != 0:  # WAIT_FAILED or an unexpected status
+                    log("show event wait failed")
+                    break
                 try:
                     on_show()
                 except Exception:
                     log_exc("show event")
-        kernel32.CloseHandle(handle)
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:
         log_exc("show event thread")
 
@@ -809,22 +1019,22 @@ def monitor_for_rect(rect):
 def pick_monitor_rect(mode: str):
     monitors = list_monitors()
     if not monitors:
-        w = user32.GetSystemMetrics(SM_CXSCREEN)
-        h = user32.GetSystemMetrics(SM_CYSCREEN)
-        return (0, 0, w, h)
+        raise CaptureError("未能确认显示器，已停止截屏。请检查显示器连接。")
     if mode == "all":
         return virtual_screen_rect()
     if mode == "primary":
-        w = user32.GetSystemMetrics(SM_CXSCREEN)
-        h = user32.GetSystemMetrics(SM_CYSCREEN)
-        return (0, 0, w, h)
-    pos = cursor_pos()
-    if pos:
-        x, y = pos
         for rect in monitors:
-            if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+            if rect[:2] == (0, 0):
                 return rect
-    return monitors[0]
+        raise CaptureError("未能确认主显示器，已停止截屏。")
+    if mode == "cursor":
+        pos = cursor_pos()
+        if pos:
+            x, y = pos
+            for rect in monitors:
+                if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                    return rect
+    raise CaptureError("未能确认光标所在的显示器，已停止截屏。请检查光标位置。")
 
 
 # ---------------------------------------------------------------------------
@@ -870,13 +1080,43 @@ def capture_screen(cfg: dict):
 
 def capture_target_rect(cfg: dict):
     """返回 (rect, is_region)。自定义选区无效时停止，绝不回退到整屏。"""
-    if str(cfg.get("capture_mode") or "monitor") == "region":
+    mode = cfg.get("capture_mode", "region" if cfg.get("capture_region") is not None else "monitor")
+    if mode == "region":
         reg = valid_screen_region(cfg.get("capture_region"))
         if reg is not None:
             x, y, w, h = reg
             return (x, y, x + w, y + h), True
         raise CaptureError("自定义选区无效或超出屏幕，请在设置里重新录制选区。")
-    return pick_monitor_rect(str(cfg.get("monitor") or "cursor")), False
+    monitor = cfg.get("monitor", "cursor")
+    if mode != "monitor" or monitor not in ("cursor", "primary", "all"):
+        raise CaptureError("截屏配置无效，请在设置里重新选择截屏范围。")
+    return pick_monitor_rect(monitor), False
+
+
+def completion_url(base_url: str) -> str:
+    """Validate the configured destination before attaching an image or key."""
+    base = (base_url or DEFAULT_CONFIG["base_url"]).strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        host = parsed.hostname
+        local = host in ("localhost", "127.0.0.1", "::1")
+        if (not host or parsed.port == 0 or parsed.username is not None
+                or any(c.isspace() or ord(c) < 32 or c in "\\?#" for c in base)
+                or not (parsed.scheme == "https" or (local and parsed.scheme == "http"))):
+            raise ValueError()
+    except ValueError:
+        raise UserError("API 地址无效。请使用 HTTPS 地址，且不要附带账户、查询参数或片段。") from None
+    suffix = "/chat/completions"
+    return base if parsed.path.endswith(suffix) else base + suffix
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never relay authorization headers or screen contents to a new URL.
+        return None
+
+
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 def _post_json(url: str, api_key: str, payload: dict, timeout: float = 90.0):
@@ -893,21 +1133,20 @@ def _post_json(url: str, api_key: str, payload: dict, timeout: float = 90.0):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise UserError("API 响应过大，请检查接口地址和模型。")
+            return resp.status, raw.decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read().decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        raise ApiError(exc.code, body) from None
+        exc.close()
+        raise ApiError(exc.code) from None
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str = ""):
         self.status = status
-        self.body = body or ""
-        super().__init__("HTTP %d: %s" % (status, self.body[:300]))
+        super().__init__("HTTP %d" % status)
 
 
 def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
@@ -922,9 +1161,8 @@ def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
         raise UserError(
             "还没有配置 API Key。\n双击打开 ScreenQA 设置窗口 → 填写「API Key」→ 点「保存并应用」。"
         )
-    base = str(cfg.get("base_url") or DEFAULT_CONFIG["base_url"]).rstrip("/")
-    model = str(cfg.get("model") or DEFAULT_CONFIG["model"]).strip()
-    url = base + "/chat/completions"
+    url = completion_url(cfg.get("base_url"))
+    model = str(cfg.get("model") or "").strip() or DEFAULT_CONFIG["model"]
     body = {
         "model": model,
         "messages": messages,
@@ -936,56 +1174,43 @@ def call_chat(cfg: dict, messages: list, tools=None, max_tokens: int = 4096,
     if thinking:
         body["thinking"] = thinking
 
-    def parse(data):
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        content = (msg.get("content") or "").strip()
-        finish = choice.get("finish_reason")
-        return content, finish, (data.get("usage") or {})
-
     def post(payload):
         if cancelled and cancelled():
             raise UserError("已停止本次识别")
         return _post_json(url, api_key, payload, timeout=timeout)
 
-    def run(extra=None):
-        payload = dict(body)
-        if extra:
-            payload.update(extra)
-        if tools:
-            payload["tools"] = tools
-        try:
-            _status, text = post(payload)
-        except ApiError as exc:
-            if "tools" in payload and exc.status in (400, 422):
-                log("tools unsupported (HTTP %s), retry without tools" % exc.status)
-                payload.pop("tools", None)
-                _status, text = post(payload)
-            else:
-                raise
-        try:
-            data = json.loads(text)
-        except Exception:
-            raise UserError("接口返回的不是 JSON：%s" % text[:200])
-        if isinstance(data, dict) and data.get("error"):
-            err = data["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            raise UserError("DeepSeek 返回错误：%s" % msg)
-        log(
-            "deepseek model=%s vision=%s tools=%s thinking=%s max_tokens=%s usage=%s finish=%s"
-            % (
-                model,
-                vision,
-                "tools" in payload,
-                (payload.get("thinking") or {}).get("type", "-"),
-                payload.get("max_tokens"),
-                json.dumps(data.get("usage") or {}, ensure_ascii=False),
-                ((data.get("choices") or [{}])[0].get("finish_reason")),
-            )
-        )
-        return parse(data)
-
-    return run()
+    payload = dict(body, tools=tools) if tools else body
+    try:
+        _status, text = post(payload)
+    except ApiError as exc:
+        if not tools or exc.status not in (400, 422):
+            raise
+        log("tools unsupported (HTTP %s), retry without tools" % exc.status)
+        payload = body
+        _status, text = post(payload)
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        raise UserError("API 响应不是有效的 JSON。请检查接口地址。") from None
+    if not isinstance(data, dict) or data.get("error"):
+        raise UserError("API 返回错误，请检查接口地址、模型和账户状态。")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise UserError("API 响应缺少有效的 choices。")
+    choice = choices[0]
+    msg = choice.get("message")
+    finish = choice.get("finish_reason")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        if not (vision and finish == "length" and (content is None or isinstance(content, str))):
+            raise UserError("API 返回了空内容或不支持的内容格式。")
+        content = ""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    counters = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if type(usage.get(k)) is int}
+    log("deepseek vision=%s tools=%s max_tokens=%d usage=%s truncated=%s"
+        % (vision, "tools" in payload, body["max_tokens"], counters, finish == "length"))
+    return content.strip(), finish, usage
 
 
 def ask_vision(cfg: dict, image_b64: str, image_size, reference: str = "",
@@ -1050,6 +1275,8 @@ def extract_question_text(cfg: dict, image_b64: str, image_size, timeout: float 
         cfg, messages, tools=None, max_tokens=1600, timeout=timeout,
         thinking={"type": "disabled"}, vision=True, cancelled=cancelled,
     )
+    if _finish == "length":
+        return ""  # Never match a partial transcription by containment.
     content = (content or "").strip()
     content = re.sub(r"^```[a-zA-Z]*\s*", "", content)
     content = re.sub(r"\s*```$", "", content).strip()
@@ -1062,7 +1289,6 @@ def friendly_error(exc: Exception) -> str:
     if isinstance(exc, UserError):
         return str(exc)
     if isinstance(exc, ApiError):
-        detail = exc.body.strip().replace("\n", " ")[:300]
         if exc.status == 401:
             return "API Key 无效或已失效（HTTP 401）。请打开设置窗口检查「API Key」。"
         if exc.status == 402:
@@ -1073,12 +1299,14 @@ def friendly_error(exc: Exception) -> str:
             return "请求太频繁或额度受限（HTTP 429），稍等再试。"
         if exc.status >= 500:
             return "DeepSeek 服务暂时不可用（HTTP %d），稍后再试。" % exc.status
-        return "请求失败（HTTP %d）：%s" % (exc.status, detail or "无详细信息")
+        if 300 <= exc.status < 400:
+            return "API 地址发生重定向（HTTP %d），请直接填写最终地址。" % exc.status
+        return "请求失败（HTTP %d），请检查 API 地址和模型设置。" % exc.status
     if isinstance(exc, urllib.error.URLError):
-        return "网络错误：%s。请检查网络/代理后重试。" % (exc.reason,)
+        return "网络错误，请检查网络和代理后重试。"
     if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
         return "请求超时，请检查网络后重试。"
-    return "识别失败：%s" % exc
+    return "识别失败，请检查配置后重试。"
 
 
 # ---------------------------------------------------------------------------
@@ -1086,7 +1314,9 @@ def friendly_error(exc: Exception) -> str:
 # ---------------------------------------------------------------------------
 
 def strip_markdown(line: str) -> str:
-    return re.sub(r"[*_#`>]", "", line or "").strip()
+    text = re.sub(r"^(?:(?:>+|#{1,6})\s+)+", "", (line or "").strip())
+    # Only remove balanced Markdown delimiters. Preserve a_b, C#, > and *.
+    return re.sub(r"(\*\*|__|`)(.+?)\1", r"\2", text).strip()
 
 
 def compact_text(text: str) -> str:
@@ -1201,13 +1431,13 @@ def answer_for_capture(cfg: dict, image_b64: str, image_size, kb=None, on_stage=
         qtext = ""
         try:
             qtext = extract_question_text(cfg, image_b64, image_size, cancelled=cancelled)
-        except Exception as exc:
-            if cancelled and cancelled():
+        except ApiError as exc:
+            if exc.status not in (400, 422) or (cancelled and cancelled()):
                 raise
-            log("kb extract failed: %s" % type(exc).__name__)
+            log("kb extract unsupported: HTTP %s" % exc.status)
         qtext = (qtext or "").strip()
         log("kb extract chars=%d" % len(qtext))
-        if len(qtext) >= 6:
+        if len(qtext) >= 5:
             qa = None
             try:
                 qa = kb.match(qtext)
@@ -1270,7 +1500,7 @@ SETTINGS_W, SETTINGS_H = 800, 900
 
 class ScreenQAApp:
     def __init__(self, cfg: dict, show_window: bool = True):
-        self.cfg = normalize_config(cfg)
+        self.cfg = _LoadedConfig(normalize_config(cfg), getattr(cfg, "revision", None))
         self._show_on_start = show_window
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1451,6 +1681,9 @@ class ScreenQAApp:
         try:
             x = event.x_root - self._drag_off[0]
             y = event.y_root - self._drag_off[1]
+            left, top, width, height = self._overlay_bounds()
+            x = max(left, min(x, left + width - self.card.winfo_width()))
+            y = max(top, min(y, top + height - self.card.winfo_height()))
             self.card.geometry("+%d+%d" % (x, y))
         except Exception:
             pass
@@ -1634,7 +1867,8 @@ class ScreenQAApp:
             bg=CARD_BG, fg=FG_DIM, selectcolor=FIELD_BG, activebackground=CARD_BG,
             activeforeground=FG, highlightthickness=0, bd=0, font=(FONT_FAMILY, 9), cursor="hand2",
         ).pack(side="left", padx=(8, 0))
-        self._hint(body, "保存后存在程序旁边的 data\\config.json 里；请不要把含 Key 的文件夹发给别人。")
+        self.key_hint = self._hint(body, "")
+        self._refresh_key_hint()
 
         self._row(body, "API 地址", lambda row: self._entry(row, self.var_base_url))
         model_row = tk.Frame(body, bg=CARD_BG)
@@ -1795,10 +2029,22 @@ class ScreenQAApp:
             body,
             "· 关闭本窗口（×）只是隐藏到后台，热键继续有效；要完全退出请点下方「退出程序」。\n"
             "· 再次双击 ScreenQA.exe（或再次运行本程序）会重新打开这个设置窗口。\n"
-            "· 整个文件夹（ScreenQA.exe + data\\）可以拷到 U 盘里随时使用；换电脑后记得重新勾选开机自启动。",
+            "· 整个文件夹（ScreenQA.exe + data\\）可以拷到 U 盘里随时使用；换电脑后需重填密钥和设置自启动。",
         )
 
+    def _refresh_key_hint(self):
+        if self.cfg.get("_config_error"):
+            self.key_hint.configure(text="配置读取或迁移失败。截屏已停用，请保留原配置并检查格式、密钥和目录权限。", fg=DANGER)
+        elif self.cfg.get("_credential_error"):
+            self.key_hint.configure(text="密钥读取或迁移失败。原文件已保留，联网已停用。请检查账户、API 地址和文件，或重新输入密钥并保存。", fg=DANGER)
+        elif _runtime_overrides().get("api_key"):
+            self.key_hint.configure(text="环境变量中的密钥只在本次运行生效，不写入配置。", fg=FG_DIM)
+        else:
+            self.key_hint.configure(text="密钥由当前 Windows 账户加密保存。换电脑或账户后请重新输入。", fg=FG_DIM)
+
     def _toggle_key_show(self):
+        if self.state == "busy" or self._picking:
+            self.var_show_key.set(False)
         self.entry_api_key.configure(show="" if self.var_show_key.get() else "*")
 
     def _refresh_kb(self):
@@ -1858,20 +2104,38 @@ class ScreenQAApp:
         for p in paths:
             try:
                 src = Path(p)
-                if not src.is_file():
+                if (src.is_symlink() or not src.is_file() or src.suffix.lower() not in TEXT_EXTENSIONS
+                        or src.stat().st_size > MAX_FILE_BYTES):
                     continue
                 dest = KB_DIR / src.name
                 idx = 2
-                while dest.exists():
-                    dest = KB_DIR / ("%s (%d)%s" % (src.stem, idx, src.suffix))
-                    idx += 1
-                shutil.copy2(src, dest)
+                with src.open("rb") as source:
+                    data = source.read(MAX_FILE_BYTES + 1)
+                if len(data) > MAX_FILE_BYTES:
+                    continue
+                while True:
+                    try:
+                        output = dest.open("xb")
+                        break
+                    except FileExistsError:
+                        dest = KB_DIR / ("%s (%d)%s" % (src.stem, idx, src.suffix))
+                        idx += 1
+                try:
+                    with output:
+                        output.write(data)
+                except OSError:
+                    dest.unlink(missing_ok=True)
+                    raise
                 added += 1
             except Exception:
                 log_exc("import kb file")
         log("kb import: %d file(s)" % added)
         self._refresh_kb()
-        self._set_status("已导入 %d 个文件到知识库 ✓" % added if added else "没有导入任何文件", "ok" if added else "error")
+        skipped = len(paths) - added
+        message = "已导入 %d 个文件到知识库" % added
+        if skipped:
+            message += "，跳过 %d 个。仅支持可读取且不超过 2 MB 的 txt、md、text 文件。" % skipped
+        self._set_status(message, "ok" if added else "error")
 
     def delete_kb_selected(self):
         try:
@@ -1881,6 +2145,9 @@ class ScreenQAApp:
         if not selection:
             self._set_status("请先在列表里选中要删除的文件", "error")
             return
+        if not messagebox.askyesno("删除知识库文件", "确定删除所选的 %d 个本地文件？无法撤销。" % len(selection),
+                                   parent=self.root):
+            return
         removed = 0
         for idx in sorted(selection, reverse=True):
             if 0 <= idx < len(self._kb_files):
@@ -1888,12 +2155,14 @@ class ScreenQAApp:
                 if not name:
                     continue
                 try:
-                    target = (KB_DIR / name).resolve()
-                    if str(target).lower().startswith(str(KB_DIR.resolve()).lower()) and target.is_file():
+                    target = KB_DIR / name
+                    if (target.name == name and target.suffix.lower() in TEXT_EXTENSIONS
+                            and not target.is_symlink() and target.is_file()
+                            and target.resolve().parent == KB_DIR.resolve()):
                         target.unlink()
                         removed += 1
                     else:
-                        log("refuse to delete outside kb dir: %s" % name)
+                        log("refused invalid kb deletion")
                 except Exception:
                     log_exc("delete kb file")
         log("kb delete: %d file(s)" % removed)
@@ -2047,6 +2316,8 @@ class ScreenQAApp:
         if self._paused or self.state == "busy":
             self._set_status("请先恢复识别或等待当前任务结束，再录制选区。", "info")
             return
+        self.var_show_key.set(False)
+        self._toggle_key_show()
         self._picking = True
         log("region pick started")
         try:
@@ -2247,12 +2518,28 @@ class ScreenQAApp:
         self._update_region_ui()
         self._apply_region_config("选区已保存并生效：x=%d, y=%d，宽 %d × 高 %d" % tuple(reg))
 
+    def _persist(self, cfg, **options):
+        revision = save_config(cfg, expected_revision=getattr(self.cfg, "revision", None), **options)
+        return _LoadedConfig(cfg, revision)
+
+    def _apply_saved_config(self, cfg):
+        # A queued keypress must never run against a different capture scope
+        # or endpoint. In-flight work also uses a snapshot of these settings.
+        boundaries = ("capture_mode", "capture_region", "monitor", "api_key", "base_url",
+                      "model", "kb_enabled", "web_search", "max_width")
+        if any(self.cfg.get(name) != cfg.get(name) for name in boundaries):
+            if self.state == "busy":
+                self.hide_all()
+            else:
+                self._gen += 1
+        self.cfg = cfg
+
     def _apply_region_config(self, status_text):
         try:
             mode = CAPTURE_SCOPE_TO_MODE.get(self.var_capture_scope.get(), "monitor")
             cfg = normalize_config(dict(self.cfg, capture_mode=mode, capture_region=self._region))
-            save_config(cfg)
-            self.cfg = cfg
+            cfg = self._persist(cfg)
+            self._apply_saved_config(cfg)
             if cfg["capture_mode"] == "region":
                 self._set_status(status_text + "（按热键只识别这块选区）", "ok")
             else:
@@ -2260,6 +2547,9 @@ class ScreenQAApp:
             log("capture region saved: mode=%s region=%s" % (cfg["capture_mode"], cfg["capture_region"]))
         except Exception as exc:
             log_exc("save capture region")
+            self._region = self.cfg["capture_region"]
+            self.var_capture_scope.set(MODE_TO_CAPTURE_SCOPE[self.cfg["capture_mode"]])
+            self._update_region_ui()
             self._set_status("保存选区失败：%s" % exc, "error")
 
     def clear_region(self):
@@ -2268,15 +2558,7 @@ class ScreenQAApp:
         self._region = None
         self.var_capture_scope.set(CAPTURE_SCOPE_LABELS[0])
         self._update_region_ui()
-        try:
-            cfg = normalize_config(dict(self.cfg, capture_mode="monitor", capture_region=None))
-            save_config(cfg)
-            self.cfg = cfg
-            log("capture region cleared: mode=monitor")
-            self._set_status("已清除自定义选区：恢复按上方「监控屏幕」整屏识别", "ok")
-        except Exception as exc:
-            log_exc("clear capture region")
-            self._set_status("清除选区失败：%s" % exc, "error")
+        self._apply_region_config("已清除自定义选区：恢复按上方「监控屏幕」整屏识别")
 
     # ---- 表单 / 保存 / 测试 ----
     def _collect_form(self) -> dict:
@@ -2313,6 +2595,10 @@ class ScreenQAApp:
                 "autostart": bool(self.var_autostart.get()),
             }
         )
+        try:
+            completion_url(cfg["base_url"])
+        except UserError as exc:
+            raise ValueError(str(exc)) from None
         return normalize_config(cfg)
 
     def save_settings(self):
@@ -2338,7 +2624,7 @@ class ScreenQAApp:
                 self.var_autostart.set(actual)
                 self._set_status(msg, "error")
                 return
-            log("autostart=%s (%s)" % (want, msg))
+            log("autostart=%s" % want)
         cfg["autostart"] = want
         requested = cfg["hotkey"]
         switch = not self._paused and requested != self._active_hotkey
@@ -2346,20 +2632,31 @@ class ScreenQAApp:
             # 只有在收到注册成功的回执后才持久化新热键。
             cfg["hotkey"] = self.cfg["hotkey"]
         try:
-            save_config(cfg)
+            cfg = self._persist(cfg, replace_unreadable=bool(self.cfg.get("_credential_error")))
         except Exception as exc:
-            self._set_status("保存配置失败：%s" % exc, "error")
+            message = "保存配置失败：%s" % exc
+            if want != actual:
+                restored, _ = set_autostart(actual)
+                self.var_autostart.set(actual if restored else is_autostart_enabled())
+                if not restored:
+                    message += "。启动项未能恢复，请核对当前开机自启动状态。"
+            self._set_status(message, "error")
             return
-        self.cfg = cfg
+        cfg.pop("_credential_error", None)
+        cfg.pop("_config_error", None)
+        self._apply_saved_config(cfg)
+        self._refresh_key_hint()
+        self.var_show_key.set(False)
+        self._toggle_key_show()
         self._apply_overlay_style()
         self._refresh_kb()
         self._set_status("已保存并应用 ✓", "ok")
         log(
-            "settings saved: hotkey=%s model=%s monitor=%s web_search=%s card_width=%s "
+            "settings saved: hotkey=%s monitor=%s web_search=%s card_width=%s "
             "card_max_height=%s font_size=%s capture_mode=%s capture_region=%s "
             "kb_enabled=%s autostart=%s api_key=%s"
             % (
-                cfg["hotkey"], cfg["model"], cfg["monitor"], cfg["web_search"],
+                cfg["hotkey"], cfg["monitor"], cfg["web_search"],
                 cfg["card_width"], cfg["card_max_height"], cfg["font_size"],
                 cfg["capture_mode"], cfg["capture_region"],
                 cfg["kb_enabled"], cfg["autostart"], "set" if cfg["api_key"] else "missing",
@@ -2473,8 +2770,11 @@ class ScreenQAApp:
 
     # ---- 线程 → 主线程消息 ----
     def _enqueue_hotkey(self):
+        # Called from the Win32 thread. Only inspect flags, never touch Tk here.
+        if getattr(self, "_recording", None) is not None or self._picking:
+            return
         # 记录按键时的模式，避免自检期间入队的按键在退出自检后发起请求。
-        self.queue.put(("hotkey", self._local_test))
+        self.queue.put(("hotkey", self._local_test, self._gen))
 
     def _poll_queue(self):
         try:
@@ -2482,7 +2782,8 @@ class ScreenQAApp:
                 item = self.queue.get_nowait()
                 kind = item[0]
                 if kind == "hotkey":
-                    self.trigger(item[1])
+                    if len(item) < 3 or item[2] == self._gen:
+                        self.trigger(item[1])
                 elif kind == "hotkey_ready":
                     spec = self._active_hotkey = item[1]
                     self._hotkey_pending = False
@@ -2497,12 +2798,12 @@ class ScreenQAApp:
                     if spec != self.cfg["hotkey"]:
                         self.cfg["hotkey"] = spec
                         try:
-                            save_config(self.cfg)
-                        except OSError:
+                            self.cfg = self._persist(self.cfg)
+                        except (OSError, UserError):
                             self._set_status("热键已生效，但写入配置失败。请检查目录写入权限。", "error")
                 elif kind == "hotkey_error":
                     msg = item[1] if len(item) > 1 else "热键不可用"
-                    log("hotkey error: %s" % msg.replace("\n", " "))
+                    log("hotkey registration failed")
                     self._hotkey_pending = False
                     self._refresh_hotkey_status()
                     if not self.root.winfo_viewable():
@@ -2562,14 +2863,23 @@ class ScreenQAApp:
     def trigger(self, local_test=False):
         if self._paused or self._hotkey_pending or not self._active_hotkey:
             return
-        if self._picking:
-            log("hotkey ignored: picking capture region")
+        if self._picking or getattr(self, "_recording", None) is not None:
+            log("hotkey ignored: recording settings")
+            return
+        if getattr(self, "var_show_key", None) is not None and self.var_show_key.get():
+            self.var_show_key.set(False)
+            self._toggle_key_show()
+            self._activity("已隐藏 API Key 并跳过本次截屏。请确认页面内容后重试。", "info")
             return
         if self.state == "busy":
             log("hotkey ignored: busy")
             return
         local_test = local_test or self._local_test
         log("hotkey received: %s" % ("local test" if local_test else "recognition"))
+        if not local_test and self.cfg.get("_credential_error"):
+            self._activity("密钥不可用，已跳过截屏。", "error")
+            self._show_error("密钥读取或迁移失败，请打开设置重新输入密钥，或使用本地自检。")
+            return
         if not local_test and not self.cfg["api_key"]:
             self._activity("已收到热键，未配置 API Key。可先使用本地自检。", "error")
             self._show_error("请先打开设置填写 API Key，或开启「本地自检」。")
@@ -2691,13 +3001,12 @@ class ScreenQAApp:
         font = tkfont.Font(family=FONT_FAMILY, size=int(self.cfg.get("font_size") or 11))
         inner = max(200, width - 64)
         lines = 0
-        for paragraph in (self.full_text or "").splitlines():
-            if not paragraph:
-                lines += 1
-                continue
-            total = 0
-            for ch in paragraph:
-                total += font.measure(ch)
+        # Only estimate the visible portion. Per-character Tcl calls can freeze
+        # the UI on long output. The text widget still receives the full answer.
+        for paragraph in (self.full_text or "")[:8192].splitlines():
+            if lines >= 26:
+                break
+            total = font.measure(paragraph)
             lines += max(1, (total + inner - 1) // inner)
         line_h = font.metrics("linespace") + 6
         text_h = max(2, min(26, lines)) * line_h + 12
@@ -2803,6 +3112,8 @@ class ScreenQAApp:
                 pass
             return
         try:
+            self.var_show_key.set(False)
+            self._toggle_key_show()
             # 关闭设置只隐藏界面，不能打断刚刚触发的自检或识别。
             if self.state != "busy":
                 self.hide_all()
@@ -2843,10 +3154,10 @@ class ScreenQAApp:
             daemon=True,
         ).start()
         log(
-            "started: version=%s data_dir=%s hotkey=%s model=%s monitor=%s capture_mode=%s "
+            "started: version=%s monitor=%s capture_mode=%s "
             "capture_region=%s web_search=%s kb_enabled=%s"
             % (
-                APP_VERSION, DATA_DIR, hotkey_label(self.cfg["hotkey"]), self.cfg["model"],
+                APP_VERSION,
                 self.cfg.get("monitor"), self.cfg.get("capture_mode"), self.cfg.get("capture_region"),
                 self.cfg.get("web_search"), self.cfg.get("kb_enabled"),
             )
@@ -2870,19 +3181,25 @@ def acquire_single_instance() -> bool:
     global _mutex_handle
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
     kernel32.CreateMutexW.restype = wt.HANDLE
-    _mutex_handle = kernel32.CreateMutexW(None, False, "Local\\ScreenQA-Windows-SingleInstance")
+    handle = kernel32.CreateMutexW(None, False, "Local\\ScreenQA-Windows-SingleInstance")
     err = ctypes.get_last_error()
-    return err != 183  # ERROR_ALREADY_EXISTS
+    if not handle:
+        raise ctypes.WinError(err)
+    if err == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _mutex_handle = handle
+    return True
 
 
 def run_test_image(cfg: dict, path: str) -> int:
     try:
-        img = Image.open(path)
+        with Image.open(path) as img:
+            b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
+            print("image: %dx%d -> %dx%d jpeg=%d bytes" % (img.width, img.height, size[0], size[1], nbytes))
     except Exception as exc:
-        print("无法打开图片 %s：%s" % (path, exc))
+        print("无法读取或编码图片 %s：%s" % (path, exc))
         return 2
-    b64, size, nbytes = encode_image_for_api(img, int(cfg.get("max_width") or 1600))
-    print("image: %dx%d -> %dx%d jpeg=%d bytes" % (img.width, img.height, size[0], size[1], nbytes))
     kb = open_kb() if cfg.get("kb_enabled", True) else None
     t = time.time()
     try:
@@ -2903,6 +3220,7 @@ def run_test_image(cfg: dict, path: str) -> int:
 
 
 def main(argv=None) -> int:
+    global _command_hotkey
     enable_dpi_awareness()
     parser = argparse.ArgumentParser(
         description="ScreenQA for Windows — 便携桌面版快捷识题助手（v%s）" % APP_VERSION
@@ -2919,31 +3237,34 @@ def main(argv=None) -> int:
     if args.config and not data_dir:
         data_dir = str(Path(args.config).expanduser().resolve().parent)
     init_paths(data_dir)
-    cfg = load_config()
-    if args.hotkey:
-        cfg["hotkey"] = args.hotkey
-
+    _command_hotkey = args.hotkey or ""
     if args.test_image:
-        return run_test_image(cfg, args.test_image)
+        return run_test_image(load_config(), args.test_image)
 
-    hotkey_bad = None
+    # Check the owner before opening or migrating its data directory.
+    try:
+        first = acquire_single_instance()
+    except OSError:
+        log_exc("single instance")
+        return 1
+    if not first:
+        return 0 if signal_show() else 1
+    cfg = load_config()
+
     try:
         parse_hotkey(cfg["hotkey"])
-    except ValueError as exc:
-        hotkey_bad = str(exc)
-        cfg["hotkey"] = DEFAULT_CONFIG["hotkey"]
-        log("bad hotkey in config: %s; fallback to %s" % (exc, cfg["hotkey"]))
-
-    if not acquire_single_instance():
-        log("another instance is running; asking it to show settings")
-        signal_show()
-        return 0
+    except ValueError:
+        # The listener will report the invalid setting. Never register an
+        # unexpected capture shortcut or put the untrusted value into logs.
+        args.minimized = False
+        log("invalid hotkey, showing settings")
 
     # 开机自启状态以实际快捷方式为准
     cfg["autostart"] = is_autostart_enabled()
-    log("config=%s data_dir=%s api_key=%s" % (CONFIG_PATH, DATA_DIR, "set" if cfg["api_key"] else "missing"))
+    log("config loaded: api_key=%s" % ("set" if cfg["api_key"] else "missing"))
     try:
-        app = ScreenQAApp(cfg, show_window=(not args.minimized))
+        needs_attention = bool(cfg.get("_credential_error") or cfg.get("_config_error"))
+        app = ScreenQAApp(cfg, show_window=not args.minimized or needs_attention)
     except Exception as exc:
         log_exc("startup")
         try:
@@ -2956,14 +3277,6 @@ def main(argv=None) -> int:
         except Exception:
             pass
         return 1
-    if hotkey_bad:
-        try:
-            app.root.after(250, lambda: app._set_status(
-                "配置里的热键 %r 不合法：%s；已临时回退 %s，请在下方重新设置。"
-                % (cfg["hotkey"], hotkey_bad, hotkey_label(cfg["hotkey"])), "error"))
-            app._show_on_start = True
-        except Exception:
-            pass
     try:
         app.run()
     except KeyboardInterrupt:

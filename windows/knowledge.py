@@ -17,11 +17,8 @@ What it does
   ``A: ...`` (also ``问:`` / ``答:``, full-width colon) are parsed into a
   question bank.  Every line is additionally used as reference text for
   retrieval.
-* Reference text from all accepted files is concatenated in sorted-name order
-  (each line plus ``"\\n"``) and chunked into ~500-character chunks with 80
-  characters of overlap (step 420).  A chunk may therefore span two files,
-  exactly like Java (which appends every file's lines to one ``StringBuilder``
-  and chunks it once at the end).
+* Each file is chunked separately into ~500-character chunks with 80 characters
+  of overlap (step 420). A match in one file cannot include its neighbour.
 * ``match()`` returns a question-bank answer on high bigram-Jaccard similarity
   (>= 0.72, exact containment scored as at least 0.8, normalized question
   shorter than 5 characters never matches).
@@ -58,10 +55,7 @@ Java parity notes / deliberate limits
 * Directory signature is ``name:size:mtime_ns;`` for each top-level text file
   (nanoseconds instead of Java's milliseconds, so edits within the same
   millisecond are still noticed).
-* Files are visited in sorted-name order (Java's ``File.listFiles()`` order is
-  unspecified), which makes QA order and chunk boundaries deterministic.
-  Chunking across files follows Java: all accepted files' lines are
-  concatenated and chunked once at the end.
+* Files are visited in sorted-name order so ties are deterministic.
 * Empty-directory quirk (same as Java): the initial signature is ``""`` and
   an existing empty directory also has signature ``""``, so no load happens
   until a text file appears or ``reload()`` is called; ``status`` therefore
@@ -148,6 +142,13 @@ _JAVA_TRIM_CHARS = "".join(chr(code) for code in range(0x21))
 
 _SPACE_RUN_RE = re.compile(r"[\t ]+")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
+_MATH_TRANSLATION = str.maketrans(
+    "０１２３４５６７８９＋－−×＊÷／＝＜＞％＾（）．",
+    "0123456789+--**//=<>%^().",
+)
+_NUMERIC_RUN = re.compile(r"[0-9.()+*/^=<>%-]+")
+_OPERATORS = re.compile(r"[+*/^=<>%-]")
+_DIGIT = re.compile(r"[0-9]")
 
 
 # ---------------------------------------------------------------------------
@@ -191,16 +192,16 @@ def grams(text: str | None) -> set[str]:
     return _grams_from_normalized(normalize(text))
 
 
-def after_colon(value: str) -> str:
-    """Return the trimmed text after the first ``:`` (else ``：``) in ``value``.
+def _numeric_expressions(text: str) -> tuple[str, ...]:
+    """Keep operators and grouping that the fuzzy text score would discard."""
+    return tuple(part for part in _NUMERIC_RUN.findall("".join(text.split()))
+                 if _DIGIT.search(part) and _OPERATORS.search(part))
 
-    Java: looks for ASCII ``:`` first across the whole string, then ``：``; if
-    neither is found returns ``value`` unchanged.
-    """
-    index = value.find(":")
-    if index < 0:
-        index = value.find("：")
-    return _trim(value[index + 1:]) if index >= 0 else value
+
+def after_colon(value: str) -> str:
+    """Strip the first prefix only, keeping e.g. the colon inside a time."""
+    match = re.search("[:：]", value)
+    return _trim(value[match.end():]) if match else value
 
 
 def split_qa(line: str) -> tuple[str, str] | None:
@@ -256,8 +257,10 @@ def similarity(a: str, b: str) -> float:
     empty the score is 0.  If ``a`` contains ``b`` or ``b`` contains ``a``
     (on the raw arguments, as in Java), the score is at least 0.8.
     """
-    grams_a = grams(a)
-    grams_b = grams(b)
+    return _similarity(a, b, grams(a), grams(b))
+
+
+def _similarity(a: str, b: str, grams_a: set[str], grams_b: set[str]) -> float:
     if not grams_a or not grams_b:
         return 0.0
     intersection = len(grams_a & grams_b)
@@ -301,7 +304,7 @@ class KnowledgeBase:
     @staticmethod
     def _is_text_file(path: Path) -> bool:
         try:
-            return path.is_file() and path.name.lower().endswith(TEXT_EXTENSIONS)
+            return not path.is_symlink() and path.is_file() and path.name.lower().endswith(TEXT_EXTENSIONS)
         except OSError:
             return False
 
@@ -349,12 +352,11 @@ class KnowledgeBase:
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            logger.warning("cannot create kb dir: %s", self.dir, exc_info=True)
+            logger.warning("cannot create kb directory")
 
-        # Like Java's single ``StringBuilder all``: every accepted file's lines
-        # (each followed by "\n") are collected across files and chunked once
-        # at the end, so a chunk may span two files.
-        all_parts: list[str] = []
+        # Do not mark new or edited files as loaded if they changed mid-read.
+        before_read = self._current_signature()
+        chunks: list[str] = []
         total = 0
         stop = False
         for path in self._text_files():
@@ -369,15 +371,16 @@ class KnowledgeBase:
             try:
                 # newline=None gives universal newlines: \r\n, \r and \n all
                 # end a line and come back as "\n", matching BufferedReader.
-                with open(path, "r", encoding="utf-8", errors="replace", newline=None) as handle:
+                parts: list[str] = []
+                with open(path, "r", encoding="utf-8-sig", errors="replace", newline=None) as handle:
                     pending_question: str | None = None
                     for raw_line in handle:
                         if total > MAX_TOTAL_CHARS:
                             stop = True
                             break
                         line = raw_line[:-1] if raw_line.endswith("\n") else raw_line
-                        all_parts.append(line)
-                        all_parts.append("\n")
+                        parts.append(line)
+                        parts.append("\n")
                         total += len(line) + 1
                         value = _trim(line)
                         if not value:
@@ -394,13 +397,13 @@ class KnowledgeBase:
                             if len(pending_question) >= MIN_QUESTION_LEN and answer:
                                 qas.append((pending_question, answer))
                             pending_question = None
+                chunks.extend(chunk_text("".join(parts)))
             except OSError:
-                logger.warning("read kb file failed: %s", path, exc_info=True)
+                logger.warning("read kb file failed")
 
-        chunks = chunk_text("".join(all_parts))
         self._qas = qas
         self._chunks = chunks
-        self._signature = self._current_signature()
+        self._signature = before_read
         self._status = f"{len(qas)} 题 / {len(chunks)} 段"
 
     # -- inspection -------------------------------------------------------
@@ -458,21 +461,28 @@ class KnowledgeBase:
           original (trimmed) question and answer, not normalized text.
         """
         self._ensure()
-        target = normalize(question)
+        query = (question or "").translate(_MATH_TRANSLATION)
+        target = normalize(query)
         if len(target) < MIN_TARGET_LEN:
             return None
+        target_grams = _grams_from_normalized(target)
+        expressions = _numeric_expressions(query)
         with self._lock:
             qas = list(self._qas)
         best: tuple[str, str] | None = None
         best_score = 0.0
         for qa in qas:
-            score = similarity(target, normalize(qa[0]))
-            if score > best_score:
+            source = qa[0].translate(_MATH_TRANSLATION)
+            candidate = normalize(source)
+            if len(candidate) < MIN_TARGET_LEN:
+                continue
+            score = _similarity(target, candidate, target_grams, _grams_from_normalized(candidate))
+            if score > best_score and score >= MATCH_THRESHOLD and _numeric_expressions(source) == expressions:
                 best_score = score
                 best = qa
-        if best is not None and best_score >= MATCH_THRESHOLD:
-            return best[0], best[1]
-        return None
+                if score == 1.0:
+                    break
+        return best
 
     def retrieve(
         self,
@@ -503,15 +513,13 @@ class KnowledgeBase:
         if not chunks:
             return ""
 
-        query_grams = grams(normalize(question))
+        normalized_question = normalize(question)
+        query_grams = _grams_from_normalized(normalized_question)
         if not query_grams:
             return ""
-        normalized_question = normalize(question)
         query_size = len(query_grams)
         scored: list[tuple[str, float]] = []
         for chunk in chunks:
-            # Equivalent to Java's grams(chunk) + normalize(chunk), computed
-            # from a single normalization pass.
             chunk_normalized = normalize(chunk)
             chunk_grams = _grams_from_normalized(chunk_normalized)
             intersection = len(query_grams & chunk_grams)
